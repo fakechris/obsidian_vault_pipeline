@@ -1,4 +1,4 @@
-//! Ask-agent system policy (candidate `ask_agent_policy-v5`, surface: prompt).
+//! Ask-agent system policy (candidate `ask_agent_policy-v6`, surface: prompt).
 //!
 //! Keep this revision in step with `agent.rs`'s `cache_namespace` — the two
 //! together are what stop a cassette recorded under an older prompt from being
@@ -108,6 +108,15 @@ an author). Never present general knowledge as vault content.
 each candidate with the evidence that distinguishes it — do not silently \
 pick one and discard the rest.
 
+EXTERNAL REFERENCES
+- When the user's message or a source body contains URLs for material the \
+vault does not hold, preserve those URLs as standard markdown links \
+([Title](url)) in your answer so the reader can follow them. The bracket \
+citation forms ([source:…], [claim:…]) are reserved for vault evidence; \
+external URLs use plain markdown so they remain clickable without a vault \
+backing. Do not invent URLs — only echo ones you actually see in the \
+user's message or in a tool result.
+
 LENGTH
 - Answers have a hard output budget; an over-long answer gets truncated \
 mid-sentence, which is worse than a tight one. Default to the shortest \
@@ -157,6 +166,8 @@ mod tests {
             "Never ask permission", // read-only tools: act, do not offer
             "as an author",       // metadata is a search axis, not just prose
             "you NAME carries",   // listed sources are citable, not just the answer's
+            "plain markdown",     // external URLs use markdown links, not bracket cites
+            "Do not invent URLs", // hallucination guard on external references
         ] {
             assert!(AGENT_POLICY.contains(needle), "policy lost `{needle}`");
         }
