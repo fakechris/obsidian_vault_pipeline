@@ -469,6 +469,13 @@ impl SessionStore {
     /// trimmed to `max_chars` (serialized length) by dropping WHOLE turns
     /// oldest-first. A turn is the trim unit, so tool_use/tool_result pairs
     /// stay intact by construction and results are never orphaned.
+    ///
+    /// When a single turn exceeds the budget, the full messages are condensed
+    /// to just the user question + final assistant answer (stripping all
+    /// intermediate tool_use/tool_result messages). This guarantees multi-turn
+    /// continuity is never completely lost — the model always sees at least the
+    /// most recent turn's Q+A even after a tool-heavy investigation
+    /// (`condensed_projection_fallback`).
     pub fn projection(&self, max_chars: usize) -> Vec<ModelMessage> {
         // Group message events by turn, in order.
         let mut turns: Vec<(String, Vec<ModelMessage>)> = Vec::new();
@@ -480,28 +487,84 @@ impl SessionStore {
                 }
             }
         }
+        // Build a Q+A condensed view for each turn from TurnStarted/TurnFinished.
+        let qa_map = self.turn_qa_map();
         // CHARS, not bytes: the budget is documented as characters, and CJK/
         // emoji content would otherwise be charged 3-4x and dropped early.
-        let turn_len = |msgs: &[ModelMessage]| -> usize {
+        let msg_len = |msgs: &[ModelMessage]| -> usize {
             msgs.iter()
                 .map(|m| serde_json::to_string(m).map(|s| s.chars().count()).unwrap_or(0))
                 .sum()
         };
         // Keep newest-first until the cap, then restore order.
-        let mut kept: Vec<usize> = Vec::new();
+        // `condensed_projection_fallback`: when a turn exceeds the budget,
+        // try its Q+A condensed form before dropping it entirely.
+        let mut kept: Vec<(usize, bool)> = Vec::new(); // (index, condensed)
         let mut used = 0usize;
-        for (i, (_, msgs)) in turns.iter().enumerate().rev() {
-            let len = turn_len(msgs);
-            if used + len > max_chars {
+        for (i, (turn_id, msgs)) in turns.iter().enumerate().rev() {
+            let len = msg_len(msgs);
+            if used + len <= max_chars {
+                used += len;
+                kept.push((i, false));
+            } else if let Some(qa) = qa_map.get(turn_id.as_str()) {
+                let condensed_len = msg_len(qa);
+                if used + condensed_len <= max_chars {
+                    used += condensed_len;
+                    kept.push((i, true));
+                } else {
+                    break;
+                }
+            } else {
                 break;
             }
-            used += len;
-            kept.push(i);
         }
         kept.reverse();
         kept.into_iter()
-            .flat_map(|i| turns[i].1.clone())
+            .flat_map(|(i, condensed)| {
+                if condensed {
+                    qa_map
+                        .get(turns[i].0.as_str())
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    turns[i].1.clone()
+                }
+            })
             .collect()
+    }
+
+    /// Build a map from turn_id → condensed [User question, Assistant answer]
+    /// messages, sourced from TurnStarted (question) and TurnFinished (answer).
+    fn turn_qa_map(&self) -> std::collections::HashMap<&str, Vec<ModelMessage>> {
+        let mut questions: std::collections::HashMap<&str, &str> =
+            std::collections::HashMap::new();
+        let mut map: std::collections::HashMap<&str, Vec<ModelMessage>> =
+            std::collections::HashMap::new();
+        for ev in &self.events {
+            match ev {
+                TranscriptEvent::TurnStarted { turn_id, question, .. } => {
+                    questions.insert(turn_id.as_str(), question.as_str());
+                }
+                TranscriptEvent::TurnFinished { turn_id, answer, .. } => {
+                    let q = questions
+                        .get(turn_id.as_str())
+                        .copied()
+                        .unwrap_or("");
+                    let mut msgs = Vec::with_capacity(2);
+                    if !q.is_empty() {
+                        msgs.push(ModelMessage::User { content: q.to_string() });
+                    }
+                    if !answer.is_empty() {
+                        msgs.push(ModelMessage::Assistant {
+                            content: answer.clone(),
+                        });
+                    }
+                    map.insert(turn_id.as_str(), msgs);
+                }
+                _ => {}
+            }
+        }
+        map
     }
 
     /// Commit a finished turn: ONE append of all its lines, fsynced. The last
@@ -653,6 +716,218 @@ impl SessionStore {
     /// All complete-turn events (read-only view; tests + future exporters).
     pub fn events(&self) -> &[TranscriptEvent] {
         &self.events
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+    use ovp_llm::{AssistantBlock, ModelMessage, ToolResultBlock};
+
+    fn store_with_events(events: Vec<TranscriptEvent>) -> SessionStore {
+        SessionStore {
+            path: std::path::PathBuf::from("/dev/null"),
+            lock_path: std::path::PathBuf::from("/dev/null.lock"),
+            session_id: "test".into(),
+            events,
+        }
+    }
+
+    fn big_tool_result(size: usize) -> String {
+        "x".repeat(size)
+    }
+
+    /// A turn with tool calls that serializes to > cap chars.
+    fn fat_turn_events(turn_id: &str, question: &str, answer: &str) -> Vec<TranscriptEvent> {
+        let tool_result_content = big_tool_result(20_000);
+        vec![
+            TranscriptEvent::TurnStarted {
+                turn_id: turn_id.into(),
+                question: question.into(),
+                idempotency_key: None,
+            },
+            TranscriptEvent::Message {
+                turn_id: turn_id.into(),
+                message: ModelMessage::User { content: question.into() },
+            },
+            TranscriptEvent::Message {
+                turn_id: turn_id.into(),
+                message: ModelMessage::AssistantBlocks {
+                    blocks: vec![AssistantBlock::ToolUse {
+                        id: "c1".into(),
+                        name: "search_sources".into(),
+                        input: serde_json::json!({"query": "test"}),
+                    }],
+                },
+            },
+            TranscriptEvent::Message {
+                turn_id: turn_id.into(),
+                message: ModelMessage::ToolResults {
+                    results: vec![ToolResultBlock {
+                        tool_call_id: "c1".into(),
+                        content: tool_result_content.clone(),
+                        is_error: false,
+                    }],
+                },
+            },
+            TranscriptEvent::Message {
+                turn_id: turn_id.into(),
+                message: ModelMessage::AssistantBlocks {
+                    blocks: vec![AssistantBlock::ToolUse {
+                        id: "c2".into(),
+                        name: "get_source".into(),
+                        input: serde_json::json!({"source_id": "abc"}),
+                    }],
+                },
+            },
+            TranscriptEvent::Message {
+                turn_id: turn_id.into(),
+                message: ModelMessage::ToolResults {
+                    results: vec![ToolResultBlock {
+                        tool_call_id: "c2".into(),
+                        content: tool_result_content.clone(),
+                        is_error: false,
+                    }],
+                },
+            },
+            TranscriptEvent::Message {
+                turn_id: turn_id.into(),
+                message: ModelMessage::AssistantBlocks {
+                    blocks: vec![AssistantBlock::ToolUse {
+                        id: "c3".into(),
+                        name: "search_claims".into(),
+                        input: serde_json::json!({"query": "test"}),
+                    }],
+                },
+            },
+            TranscriptEvent::Message {
+                turn_id: turn_id.into(),
+                message: ModelMessage::ToolResults {
+                    results: vec![ToolResultBlock {
+                        tool_call_id: "c3".into(),
+                        content: tool_result_content,
+                        is_error: false,
+                    }],
+                },
+            },
+            TranscriptEvent::Message {
+                turn_id: turn_id.into(),
+                message: ModelMessage::Assistant { content: answer.into() },
+            },
+            TranscriptEvent::TurnFinished {
+                turn_id: turn_id.into(),
+                stopped_reason: "final".into(),
+                answer: answer.into(),
+                rounds: 3,
+                input_tokens_total: 100,
+                output_tokens_total: 50,
+            },
+        ]
+    }
+
+    #[test]
+    fn projection_returns_empty_for_no_turns() {
+        let store = store_with_events(vec![]);
+        assert!(store.projection(60_000).is_empty());
+    }
+
+    #[test]
+    fn projection_keeps_small_turns_intact() {
+        let events = vec![
+            TranscriptEvent::TurnStarted {
+                turn_id: "t1".into(),
+                question: "hello".into(),
+                idempotency_key: None,
+            },
+            TranscriptEvent::Message {
+                turn_id: "t1".into(),
+                message: ModelMessage::User { content: "hello".into() },
+            },
+            TranscriptEvent::Message {
+                turn_id: "t1".into(),
+                message: ModelMessage::Assistant { content: "hi there".into() },
+            },
+            TranscriptEvent::TurnFinished {
+                turn_id: "t1".into(),
+                stopped_reason: "final".into(),
+                answer: "hi there".into(),
+                rounds: 0,
+                input_tokens_total: 10,
+                output_tokens_total: 5,
+            },
+        ];
+        let store = store_with_events(events);
+        let proj = store.projection(60_000);
+        assert_eq!(proj.len(), 2);
+    }
+
+    /// The critical bug: a fat turn that exceeds max_chars used to be dropped
+    /// entirely, leaving projection empty. With the condensed fallback it
+    /// degrades to Q+A instead.
+    #[test]
+    fn projection_condenses_oversized_turn_to_qa() {
+        let events = fat_turn_events("t1", "analyze this article", "found 3 items");
+        let store = store_with_events(events);
+        // Full turn is >> 60K chars (3 tool results of 20K each).
+        let proj_full = store.projection(1_000_000);
+        assert!(proj_full.len() > 2, "full projection has tool calls");
+        // With a small cap, the old code returned empty; new code condenses.
+        let proj = store.projection(1_000);
+        assert_eq!(proj.len(), 2, "condensed to Q+A");
+        match &proj[0] {
+            ModelMessage::User { content } => assert_eq!(content, "analyze this article"),
+            other => panic!("expected User, got {other:?}"),
+        }
+        match &proj[1] {
+            ModelMessage::Assistant { content } => assert_eq!(content, "found 3 items"),
+            other => panic!("expected Assistant, got {other:?}"),
+        }
+    }
+
+    /// Two turns: first is fat (condensed), second is small (kept intact).
+    #[test]
+    fn projection_mixes_condensed_and_full_turns() {
+        let mut events = fat_turn_events("t1", "big question", "big answer");
+        events.extend(vec![
+            TranscriptEvent::TurnStarted {
+                turn_id: "t2".into(),
+                question: "small q".into(),
+                idempotency_key: None,
+            },
+            TranscriptEvent::Message {
+                turn_id: "t2".into(),
+                message: ModelMessage::User { content: "small q".into() },
+            },
+            TranscriptEvent::Message {
+                turn_id: "t2".into(),
+                message: ModelMessage::Assistant { content: "small a".into() },
+            },
+            TranscriptEvent::TurnFinished {
+                turn_id: "t2".into(),
+                stopped_reason: "final".into(),
+                answer: "small a".into(),
+                rounds: 0,
+                input_tokens_total: 10,
+                output_tokens_total: 5,
+            },
+        ]);
+        let store = store_with_events(events);
+        // Budget enough for t2 full + t1 condensed, but not t1 full.
+        let proj = store.projection(2_000);
+        assert_eq!(proj.len(), 4, "condensed t1 (2 msgs) + full t2 (2 msgs)");
+        // Order: t1 condensed, then t2 full.
+        match &proj[0] {
+            ModelMessage::User { content } => assert_eq!(content, "big question"),
+            other => panic!("expected User for t1, got {other:?}"),
+        }
+        match &proj[1] {
+            ModelMessage::Assistant { content } => assert_eq!(content, "big answer"),
+            other => panic!("expected Assistant for t1, got {other:?}"),
+        }
+        match &proj[2] {
+            ModelMessage::User { content } => assert_eq!(content, "small q"),
+            other => panic!("expected User for t2, got {other:?}"),
+        }
     }
 }
 
