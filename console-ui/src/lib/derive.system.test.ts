@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   attentionGroupRetryable,
+  reconcileAttentionQueue,
   llmExtraOf,
   attentionGroupKey,
   attentionGroups,
@@ -44,11 +45,35 @@ describe('System page helpers', () => {
     expect(attentionGroupKey(src('blocked', 'something new'))).toBe('other');
   });
 
-  it('offers a retry only where another round can help', () => {
-    expect(['quota', 'network', 'provider'].every((k) => attentionGroupRetryable(k as never))).toBe(true);
-    expect(attentionGroupRetryable('extraction')).toBe(false);
+  it('offers a retry for every blocked cause except a capture with no body', () => {
+    expect(
+      ['quota', 'network', 'provider', 'extraction', 'other'].every((k) =>
+        attentionGroupRetryable(k as never),
+      ),
+    ).toBe(true);
     expect(attentionGroupRetryable('needs_content')).toBe(false);
-    expect(attentionGroupRetryable('other')).toBe(false);
+  });
+
+  it('keeps a queue mark only while the source is still blocked at that failure count', () => {
+    const sources = [
+      src('blocked', 'truth-layer error: 0 units extracted', 'same'),
+      src('blocked', 'truth-layer error: 0 units extracted', 'worse'),
+      src('processed', undefined, 'done'),
+    ];
+    sources[0].fail_count = 3;
+    sources[1].fail_count = 6;
+    sources[2].fail_count = 3;
+    const kept = reconcileAttentionQueue(
+      [
+        { sha: 'same', failCount: 3 },
+        { sha: 'same', failCount: 3 },
+        { sha: 'worse', failCount: 3 },
+        { sha: 'done', failCount: 3 },
+        { sha: 'missing', failCount: 3 },
+      ],
+      sources,
+    );
+    expect(kept).toEqual([{ sha: 'same', failCount: 3 }]);
   });
 
   it('orders groups by size and keeps members in input order', () => {

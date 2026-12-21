@@ -339,8 +339,9 @@ const RETRY_BATCH = 500;
 export async function retryAttention(
   shas: string[],
   reason: string,
-): Promise<{ granted: number; skipped: string[] }> {
+): Promise<{ granted: number; skipped: string[]; alreadyQueued: number }> {
   let granted = 0;
+  let alreadyQueued = 0;
   const skipped: string[] = [];
   for (let i = 0; i < shas.length; i += RETRY_BATCH) {
     const resp = await fetch('/api/attention/retry', {
@@ -349,13 +350,14 @@ export async function retryAttention(
       body: JSON.stringify({ shas: shas.slice(i, i + RETRY_BATCH), reason }),
     });
     const body = (await resp.json().catch(() => null)) as
-      | { granted?: number; skipped?: string[]; error?: string }
+      | { granted?: number; skipped?: string[]; already_queued?: string[]; error?: string }
       | null;
     if (!resp.ok) throw new Error(body?.error ?? `retry failed (${resp.status})`);
     granted += body?.granted ?? 0;
+    alreadyQueued += body?.already_queued?.length ?? 0;
     skipped.push(...(body?.skipped ?? []));
   }
-  return { granted, skipped };
+  return { granted, skipped, alreadyQueued };
 }
 
 export function fetchSettings(): Promise<SettingsPayload> {

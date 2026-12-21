@@ -2195,12 +2195,40 @@ export function attentionGroupKey(s: SourceRow): AttentionGroupKey {
   return 'other';
 }
 
-/** Groups whose blocked sources are worth another round once the cause is
- * fixed (quota topped up / provider switched, network back). Extraction
- * failures are content problems — retrying them only burns calls — and
- * needs-content sources are not blocked at all. */
+/** Blocked groups can be re-queued. The exception is `needs_content`: the
+ * capture has no article body, so another model call cannot help. Extraction
+ * failures are included — a model switch is a real reason to try again. */
 export function attentionGroupRetryable(key: AttentionGroupKey): boolean {
-  return key === 'quota' || key === 'network' || key === 'provider';
+  return key !== 'needs_content';
+}
+
+/** One source the operator already sent back to the queue. `failCount` is
+ * the index's failure count at click time. */
+export interface AttentionQueueMark {
+  sha: string;
+  failCount: number;
+}
+
+/** Keep marks that still cover a blocked source at the same failure count.
+ * A higher `fail_count` means new failures since the click, so the Retry
+ * button comes back. A source that left `blocked` is dropped. Duplicate
+ * shas collapse to the first mark. */
+export function reconcileAttentionQueue(
+  marks: AttentionQueueMark[],
+  sources: SourceRow[],
+): AttentionQueueMark[] {
+  const bySha = new Map(sources.map((s) => [s.sha256, s]));
+  const seen = new Set<string>();
+  const out: AttentionQueueMark[] = [];
+  for (const mark of marks) {
+    if (seen.has(mark.sha)) continue;
+    const source = bySha.get(mark.sha);
+    if (!source || source.status !== 'blocked') continue;
+    if (source.fail_count > mark.failCount) continue;
+    seen.add(mark.sha);
+    out.push(mark);
+  }
+  return out;
 }
 
 /** Groups in descending size (ties by key), each keeping input order. */
