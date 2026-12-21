@@ -4206,3 +4206,12 @@ button.linkish:hover {
   padding: 0.15rem 0.7rem;
   font-size: var(--ovp-text-xs);
 }
+.attention-group .attention-retry:disabled {
+  cursor: default;
+  opacity: 0.7;
+}
+.attention-queued {
+  margin-left: 0.75rem;
+  color: var(--accent);
+  font-weight: 600;
+}

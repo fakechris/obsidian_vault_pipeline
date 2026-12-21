@@ -8,7 +8,7 @@
  * switcher, automation, publish, system info, surfaces, concepts).
  * Internal vocabulary (pack/unit/ledger) is allowed HERE and only here
  * (design §6, BL-051 word layering). */
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import AttentionCard from '../components/AttentionCard';
 import AutomationPanel from '../components/AutomationPanel';
@@ -38,6 +38,8 @@ import {
   attentionGroupRetryable,
   attentionGroups,
   attentionSources,
+  reconcileAttentionQueue,
+  type AttentionQueueMark,
   llmExtraOf,
   llmProfileSet,
   llmSetupSummary,
@@ -131,27 +133,106 @@ function RunsSection({ model }: { model: IndexModel }) {
   );
 }
 
+/** Sources the operator already sent back to the queue. Survives a refresh
+ * so a stale index cannot bring the Retry button back for the same failure
+ * count. A later, higher `fail_count` drops the mark (see
+ * `reconcileAttentionQueue`). */
+const ATTENTION_QUEUE_KEY = 'ovp.attention.queue';
+
+function loadAttentionQueue(): AttentionQueueMark[] {
+  try {
+    const raw = localStorage.getItem(ATTENTION_QUEUE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.flatMap((item) => {
+      if (!item || typeof item !== 'object') return [];
+      const sha = (item as { sha?: unknown }).sha;
+      const failCount = (item as { failCount?: unknown }).failCount;
+      if (typeof sha !== 'string' || typeof failCount !== 'number') return [];
+      return [{ sha, failCount }];
+    });
+  } catch {
+    return [];
+  }
+}
+
+function saveAttentionQueue(marks: AttentionQueueMark[]) {
+  try {
+    localStorage.setItem(ATTENTION_QUEUE_KEY, JSON.stringify(marks));
+  } catch {
+    /* private mode or a full quota — the in-memory mark still covers this view */
+  }
+}
+
 /** Sources needing the operator, grouped by cause and collapsed: dozens of
  * near-identical cards (one provider outage blocks twenty sources) become a
  * handful of rows; open a group to act on its sources. */
 function AttentionSection({ model }: { model: IndexModel }) {
   const { t } = useI18n();
   const groups = useMemo(() => attentionGroups(attentionSources(model)), [model]);
-  // Per-group retry outcome: granted count, or an error message.
-  const [retried, setRetried] = useState<Record<string, { granted?: number; error?: string }>>({});
-  const [busy, setBusy] = useState<string | null>(null);
+  const [queue, setQueue] = useState<AttentionQueueMark[]>(() =>
+    reconcileAttentionQueue(loadAttentionQueue(), model.sources),
+  );
+  // setState is async: two clicks in one tick must not both fire.
+  const busyRef = useRef<string | null>(null);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [notice, setNotice] = useState<
+    Record<string, { kind: 'queued' | 'already' | 'error'; n: number; error?: string }>
+  >({});
+  const [banner, setBanner] = useState<string | null>(null);
   const [runNote, setRunNote] = useState<string | null>(null);
+  const queuedShas = useMemo(() => new Set(queue.map((m) => m.sha)), [queue]);
 
-  const onRetry = (key: string, shas: string[]) => {
-    setBusy(key);
-    retryAttention(shas, `portal: retry group ${key}`)
+  useEffect(() => {
+    const next = reconcileAttentionQueue(loadAttentionQueue(), model.sources);
+    setQueue(next);
+    saveAttentionQueue(next);
+  }, [model]);
+
+  const onRetry = (key: string, blocked: { sha256: string; fail_count: number }[]) => {
+    if (busyRef.current) return;
+    busyRef.current = key;
+    setBusyKey(key);
+    setNotice((m) => {
+      const copy = { ...m };
+      delete copy[key];
+      return copy;
+    });
+    retryAttention(
+      blocked.map((s) => s.sha256),
+      `portal: retry group ${key}`,
+    )
       .then((r) => {
-        setRetried((m) => ({ ...m, [key]: { granted: r.granted } }));
-        // The server rebuilt the index; reload so the group shrinks.
+        // Mark even when granted is 0. The running server reports a second
+        // click as granted 0 (the grant file already exists) and the index
+        // can stay stale, so the button would otherwise stay clickable.
+        const next = reconcileAttentionQueue(
+          [
+            ...loadAttentionQueue(),
+            ...blocked.map((s) => ({ sha: s.sha256, failCount: s.fail_count })),
+          ],
+          model.sources,
+        );
+        setQueue(next);
+        saveAttentionQueue(next);
+        const kind = r.granted > 0 ? 'queued' : 'already';
+        const n = r.granted > 0 ? r.granted : blocked.length;
+        setNotice((m) => ({ ...m, [key]: { kind, n } }));
+        setBanner(
+          kind === 'queued'
+            ? t('system.attentionQueued', { n })
+            : t('system.attentionAlreadyQueued', { n }),
+        );
         window.dispatchEvent(new Event('ovp:model-refresh'));
       })
-      .catch((e: Error) => setRetried((m) => ({ ...m, [key]: { error: e.message } })))
-      .finally(() => setBusy(null));
+      .catch((e: Error) => {
+        setNotice((m) => ({ ...m, [key]: { kind: 'error', n: blocked.length, error: e.message } }));
+      })
+      .finally(() => {
+        busyRef.current = null;
+        setBusyKey(null);
+      });
   };
   const onRunNow = () => {
     setRunNote(null);
@@ -163,9 +244,9 @@ function AttentionSection({ model }: { model: IndexModel }) {
   return (
     <div className="section">
       <h2>{t('system.attentionTitle')}</h2>
-      {Object.values(retried).some((r) => (r.granted ?? 0) > 0) && (
-        <p className="sm">
-          {t('system.attentionRequeued')}{' '}
+      {banner && (
+        <p className="sm attention-queued">
+          {banner}{' '}
           <button type="button" className="linkish" onClick={onRunNow}>
             {t('system.attentionRunNow')}
           </button>
@@ -179,32 +260,59 @@ function AttentionSection({ model }: { model: IndexModel }) {
       ) : (
         groups.map((g) => {
           const blocked = g.sources.filter((s) => s.status === 'blocked');
-          const outcome = retried[g.key];
+          const pending = blocked.filter((s) => !queuedShas.has(s.sha256));
+          const queuedN = blocked.length - pending.length;
+          const note = notice[g.key];
+          const status =
+            note?.kind === 'error'
+              ? t('system.attentionRetryFailed', { error: note.error ?? '' })
+              : note?.kind === 'already'
+                ? t('system.attentionAlreadyQueued', { n: note.n })
+                : note?.kind === 'queued'
+                  ? t('system.attentionQueued', { n: note.n })
+                  : queuedN > 0 && pending.length === 0
+                    ? t('system.attentionQueued', { n: queuedN })
+                    : null;
+          const visible = g.sources.filter(
+            (s) => !(s.status === 'blocked' && queuedShas.has(s.sha256)),
+          );
           return (
             <details className="attention-group" key={g.key}>
               <summary>
                 <strong>{t(`system.attentionGroup.${g.key}`)}</strong>
                 <span className="muted"> · {g.sources.length}</span>
                 <span className="sm muted"> — {t(`system.attentionGroupHint.${g.key}`)}</span>
-                {/* On the summary row so it is usable without expanding;
-                    preventDefault keeps the click from toggling the group. */}
-                {attentionGroupRetryable(g.key) && blocked.length > 0 && (
+                {/* On the summary row so it is usable without expanding.
+                    preventDefault on mousedown stops Safari toggling the
+                    <details> when the button inside <summary> is clicked. */}
+                {attentionGroupRetryable(g.key) && pending.length > 0 && (
                   <button
                     type="button"
                     className="publish-btn attention-retry"
-                    disabled={busy === g.key}
+                    disabled={busyKey !== null}
                     title={t('system.attentionRetryHint')}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                    }}
                     onClick={(e) => {
                       e.preventDefault();
-                      onRetry(g.key, blocked.map((s) => s.sha256));
+                      e.stopPropagation();
+                      onRetry(g.key, pending);
                     }}
                   >
-                    {t('system.attentionRetry', { n: blocked.length })}
+                    {busyKey === g.key
+                      ? t('system.attentionRetrying')
+                      : t('system.attentionRetry', { n: pending.length })}
                   </button>
                 )}
+                {status && (
+                  <span className={note?.kind === 'error' ? 'sm warn attention-queued' : 'sm attention-queued'}>
+                    {status}
+                  </span>
+                )}
               </summary>
-              {outcome?.error && <p className="sm warn">{outcome.error}</p>}
-              {g.sources.map((s) => (
+              {visible.map((s) => (
                 <AttentionCard source={s} key={`${s.sha256}-${s.status}`} />
               ))}
             </details>

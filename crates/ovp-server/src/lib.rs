@@ -356,6 +356,11 @@ struct AppState {
     ovp2_bin: Option<PathBuf>,
     /// Serializes attention-ack read-modify-writes.
     acks_write_lock: std::sync::Mutex<()>,
+    /// Serializes portal projection rebuilds for the whole read and write.
+    /// Tag curation and attention retry both rebuild `index.json`; without
+    /// this, two rebuilds finish out of order and the older snapshot wins.
+    /// Never take `acks_write_lock` or `tags_write_lock` while holding this.
+    projection_build_lock: std::sync::Mutex<()>,
     /// Agent-path flag (see [`ServeConfig::ask_agent`]).
     ask_agent: bool,
     /// Per-session agent progress feeds (`progress_slot_bounded`): replaced at
@@ -864,6 +869,7 @@ pub fn run_server(config: ServeConfig) -> Result<(), String> {
         manual_run: Arc::new(std::sync::Mutex::new(ManualRun::default())),
         ovp2_bin: config.ovp2_bin,
         acks_write_lock: std::sync::Mutex::new(()),
+        projection_build_lock: std::sync::Mutex::new(()),
         ask_agent: config.ask_agent,
         ask_progress: Arc::new(std::sync::Mutex::new(HashMap::new())),
         chat_saves: Arc::new(std::sync::Mutex::new(())),
@@ -1537,6 +1543,10 @@ fn handle_source_tags_post(
 /// Synchronous — vault-scale rebuilds are ~2s and curation is a
 /// one-operator surface.
 fn rebuild_index_now(state: &AppState) -> Result<ovp_index::IndexModel, String> {
+    // Across the ledger read and the index write. Retry drops `acks_write_lock`
+    // before calling; tag handlers already hold `tags_write_lock` and this
+    // function does not take it back, so the two locks cannot cycle.
+    let _build = state.projection_build_lock.lock().unwrap_or_else(|e| e.into_inner());
     let built_at = ovp_index::now_rfc3339();
     let date = built_at.get(..10).unwrap_or("1970-01-01").to_string();
     let model = ovp_index::build_index_at(&state.vault_root, &date, Some("tags-ui"), &built_at)?;
@@ -2374,8 +2384,10 @@ fn attention_ack_path(dir: &Path, sha: &str, status: &str) -> std::path::PathBuf
 /// sources another round (portal Attention → "retry this group"). Appends a
 /// retry grant per source that is BLOCKED right now (failures at the retry
 /// cap since its last grant), with the current failure count as the new zero
-/// point; the next daily run plans them again. Anything not blocked is
-/// skipped and reported. The index is rebuilt so Attention updates at once.
+/// point; the next daily run plans them again. A source that already has a
+/// grant and is under the cap is `already_queued` (a second click). Anything
+/// else not blocked is `skipped`. The index is rebuilt only when a new grant
+/// was written.
 fn handle_attention_retry(state: &AppState, body: &str) -> Response<std::io::Cursor<Vec<u8>>> {
     let v: serde_json::Value = match serde_json::from_str(body) {
         Ok(v) => v,
@@ -2399,9 +2411,11 @@ fn handle_attention_retry(state: &AppState, body: &str) -> Response<std::io::Cur
     let at = ovp_index::now_rfc3339();
     let mut grants = Vec::new();
     let mut skipped = Vec::new();
+    let mut already_queued = Vec::new();
     for sha in shas {
         let total = totals.get(sha).copied().unwrap_or(0);
-        let counted = ovp_daily::effective_failures(total, granted_before.get(sha).copied());
+        let prior = granted_before.get(sha).copied();
+        let counted = ovp_daily::effective_failures(total, prior);
         if counted >= ovp_daily::MAX_FAILURES_BEFORE_BLOCKED {
             grants.push(ovp_daily::RetryGrant {
                 schema: ovp_daily::RETRY_GRANT_SCHEMA.into(),
@@ -2410,6 +2424,8 @@ fn handle_attention_retry(state: &AppState, body: &str) -> Response<std::io::Cur
                 granted_at: at.clone(),
                 reason: reason.clone(),
             });
+        } else if prior.is_some() {
+            already_queued.push(sha.to_string());
         } else {
             skipped.push(sha.to_string());
         }
@@ -2422,6 +2438,7 @@ fn handle_attention_retry(state: &AppState, body: &str) -> Response<std::io::Cur
     let body = serde_json::json!({
         "granted": grants.len(),
         "skipped": skipped,
+        "already_queued": already_queued,
         "index_rebuilt": rebuilt,
     });
     json_response(200, &body.to_string())
@@ -6048,6 +6065,7 @@ mod tests {
             manual_run: Arc::new(std::sync::Mutex::new(ManualRun::default())),
             ovp2_bin: None,
             acks_write_lock: std::sync::Mutex::new(()),
+            projection_build_lock: std::sync::Mutex::new(()),
             ask_agent: false,
             ask_progress: Arc::new(std::sync::Mutex::new(HashMap::new())),
             chat_saves: Arc::new(std::sync::Mutex::new(())),
@@ -6957,11 +6975,14 @@ mod tests {
         let v = post(r#"{"shas":["b10c4ed1","fa11ed01","0000beef"],"reason":"quota restored"}"#);
         assert_eq!(v["granted"], 1);
         assert_eq!(v["skipped"], serde_json::json!(["fa11ed01", "0000beef"]));
+        assert_eq!(v["already_queued"], serde_json::json!([]));
         let grants = ovp_daily::read_retry_grants(&vault);
         assert_eq!(grants.get("b10c4ed1"), Some(&3));
-        // Already re-admitted → no longer blocked → a second click is a no-op.
+        // Already re-admitted → a second click grants nothing and says so.
         let v = post(r#"{"shas":["b10c4ed1"]}"#);
         assert_eq!(v["granted"], 0);
+        assert_eq!(v["already_queued"], serde_json::json!(["b10c4ed1"]));
+        assert_eq!(v["skipped"], serde_json::json!([]));
 
         assert_eq!(
             dispatch(&st, Method::Post, "/api/attention/retry", r#"{"shas":[]}"#).status_code(),
