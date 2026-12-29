@@ -561,6 +561,7 @@ mod tests {
 
     fn src(sha: &str, status: SourceStatus) -> SourceRow {
         SourceRow {
+            link_titles: Vec::new(),
             sha256: sha.into(),
             status,
             title: Some(format!("Src {sha}")),

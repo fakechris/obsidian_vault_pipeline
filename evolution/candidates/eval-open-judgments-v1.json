@@ -1,0 +1,35 @@
+{
+  "kind": "ovp.evolution.candidate/v1",
+  "id": "eval-open-judgments-v1",
+  "base_version": "evaluation-integrity/v1",
+  "target_version": "evaluation-integrity/v2",
+  "surface": "runtime",
+  "component": "runtime.evolve_ab",
+  "hypothesis": "Flagging candidates outside the reference pool makes an incomplete reference miss visible without changing frozen recall. Measure on a partial-judgment fixture. The retrieval smoke only checks compatibility.",
+  "predicted_delta": {
+    "flagged_partial_judgments": {
+      "baseline": 0,
+      "target": 1
+    }
+  },
+  "guardrails": {
+    "accepted_without_quote": 0
+  },
+  "eval_plan": {
+    "replay_set": "fixtures/evolution/retrieval-smoke",
+    "paired_sources": 2,
+    "soak": false,
+    "paired_run": {
+      "runner": "retrieval",
+      "fixture_dir": "fixtures/evolution/retrieval-smoke",
+      "control_query_mode": "verbatim",
+      "candidate_query_mode": "terms",
+      "k": 1,
+      "min_mean_recall_delta": 0,
+      "timeout_seconds": 60,
+      "expected_questions": 2
+    }
+  },
+  "rollback": "Revert eval-open-judgments-v1 changes and restore previous component behavior. Keep historical reports and invalidate affected caches.",
+  "ablation_required": false
+}

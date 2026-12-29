@@ -509,8 +509,9 @@ fn attach_tags(vault_root: &Path, rows: &mut [SourceRow]) -> Result<usize, Strin
     let aliases = TagAliases::load(vault_root)?;
     let inferred = TagsInferredFile::load(vault_root)?.unwrap_or_default();
     let mut tagged = 0;
+    let mut links = crate::link_titles::LinkTitles::new(rows);
     let layout = VaultLayout::new();
-    for row in rows.iter_mut() {
+    for (i, row) in rows.iter_mut().enumerate() {
         let Some(rel) = row.rel_path.as_deref() else {
             continue;
         };
@@ -539,6 +540,7 @@ fn attach_tags(vault_root: &Path, rows: &mut [SourceRow]) -> Result<usize, Strin
             continue;
         };
         // Same truth rule as tags: the note's current frontmatter wins.
+        links.observe(i, &row.sha256, &doc.body_markdown);
         row.annotation = doc.annotation.clone();
         row.meta = meta;
         row.tags = canonical_tags(&doc.tags, &aliases);
@@ -584,6 +586,7 @@ fn attach_tags(vault_root: &Path, rows: &mut [SourceRow]) -> Result<usize, Strin
             .map(|e| e.id)
             .collect();
     }
+    links.attach(rows);
     Ok(tagged)
 }
 

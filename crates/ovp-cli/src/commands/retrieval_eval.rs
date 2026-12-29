@@ -117,6 +117,9 @@ struct QuestionReport {
     /// evaluator can recompute recall against frozen qrels instead of trusting
     /// precomputed aggregate metrics.
     source_ranks: BTreeMap<String, Vec<String>>,
+    /// Deduplicated pool for blind review, sorted independently of tool order.
+    unjudged_source_ids: Vec<String>,
+    source_review_required: bool,
 }
 
 const TOOL_BUDGET: Duration = Duration::from_secs(60);
@@ -729,7 +732,17 @@ fn score_question(
         source_recall.insert("union".to_string(), per_k);
     }
 
+    let unjudged_source_ids: Vec<_> = per_tool_sources
+        .into_iter()
+        .flatten()
+        .filter(|id| !gold_sources.contains(id))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
     QuestionReport {
+        source_review_required: !unjudged_source_ids.is_empty(),
+        unjudged_source_ids,
         id: q.id.clone(),
         effective_query,
         class: q.class.clone().unwrap_or_else(|| "unclassified".into()),
@@ -819,6 +832,8 @@ fn assemble_report(
         "questions": rows.len(),
         "confidence_counts": confidence_counts,
         "negatives_with_hits": negatives_with_hits,
+        "source_recall_basis": "Known source labels only. A miss with unjudged candidates does not establish absence.",
+        "source_review_required": rows.iter().filter(|r| r.source_review_required).count(),
         "buckets": bucket_stats,
         "per_question": rows,
     })
@@ -925,6 +940,7 @@ mod tests {
 
     fn source_row(sha: &str, title: &str) -> ovp_index::SourceRow {
         ovp_index::SourceRow {
+            link_titles: Vec::new(),
             sha256: sha.into(),
             status: ovp_index::SourceStatus::Processed,
             title: Some(title.into()),
@@ -1127,6 +1143,16 @@ mod tests {
         assert_eq!(hit.source_recall["union"]["@10"], 1.0);
         assert_eq!(hit.source_recall["search_sources"]["@10"], 1.0);
         assert!(hit.tool_errors.is_empty(), "errors: {:?}", hit.tool_errors);
+
+        assert!(!hit.source_review_required);
+        let mut partial = load_qrels(&qdir).unwrap().remove(0);
+        partial.question = "cooking".into();
+        let miss = score_question(&mut tools, &partial, &ks, 10, QueryMode::Verbatim);
+        assert_eq!(miss.source_recall["union"]["@10"], 0.0);
+        assert_eq!(miss.unjudged_source_ids, ["bbbb2222"]);
+        assert!(miss.source_review_required);
+        let report = assemble_report(&[partial], vec![miss], &ks, QueryMode::Verbatim);
+        assert_eq!(report["source_review_required"], 1);
 
         let neg = &rows[1];
         assert!(neg.no_answer);

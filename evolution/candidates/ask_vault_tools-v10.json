@@ -1,0 +1,35 @@
+{
+  "kind": "ovp.evolution.candidate/v1",
+  "id": "ask_vault_tools-v10",
+  "base_version": "v9",
+  "target_version": "v10",
+  "surface": "runtime",
+  "component": "runtime.ask_vault_tools",
+  "hypothesis": "Resolving distinctive inbound link titles to unique canonical article URLs promotes the referenced source with provenance in the synthetic lookup test. The retrieval smoke only checks compatibility.",
+  "predicted_delta": {
+    "alias_target_at_one": {
+      "baseline": 0,
+      "target": 1
+    }
+  },
+  "guardrails": {
+    "accepted_without_quote": 0
+  },
+  "eval_plan": {
+    "replay_set": "fixtures/evolution/retrieval-smoke",
+    "paired_sources": 2,
+    "soak": false,
+    "paired_run": {
+      "runner": "retrieval",
+      "fixture_dir": "fixtures/evolution/retrieval-smoke",
+      "control_query_mode": "verbatim",
+      "candidate_query_mode": "terms",
+      "k": 1,
+      "min_mean_recall_delta": 0,
+      "timeout_seconds": 60,
+      "expected_questions": 2
+    }
+  },
+  "rollback": "Revert ask_vault_tools-v10 changes and restore previous component behavior. Keep historical reports and invalidate affected caches.",
+  "ablation_required": false
+}

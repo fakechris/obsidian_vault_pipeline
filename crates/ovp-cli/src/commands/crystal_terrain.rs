@@ -557,6 +557,7 @@ mod tests {
 
     fn source(sha: &str, tags: &[&str], inferred: &[&str]) -> SourceRow {
         SourceRow {
+            link_titles: Vec::new(),
             sha256: sha.into(),
             status: ovp_index::SourceStatus::Processed,
             title: None,

@@ -156,15 +156,25 @@ pub struct SourceRow {
     /// Serde-additive: pre-entity indexes deserialize to empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entities: Vec<String>,
+    /// Private discovery hints from other notes. Older indexes have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub link_titles: Vec<LinkTitle>,
     /// Precomputed portal graph position `[x, y]` (source-centric view).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xy: Option<[f64; 2]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinkTitle {
+    pub label: String,
+    pub from_source_id: String,
 }
 
 impl SourceRow {
     /// Minimal row for tests / fold seeds — all optional axes empty.
     pub fn blank(sha256: impl Into<String>, status: SourceStatus) -> Self {
         Self {
+            link_titles: Vec::new(),
             sha256: sha256.into(),
             status,
             title: None,

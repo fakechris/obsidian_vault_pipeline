@@ -519,11 +519,9 @@ pub fn run_agent_turn_with_progress(
             temperature: cfg.temperature,
             tools: (!tool_defs.is_empty()).then(|| tool_defs.clone()),
             // Bumped with each ACCEPTED policy version (prompt-version
-            // isolation for recorded cassettes): v6 = ask_agent_policy-v6,
-            // which adds EXTERNAL REFERENCES (preserve user-provided URLs
-            // as markdown links). Replaying an older cassette against a
-            // newer prompt answers a question never asked.
-            cache_namespace: Some("ask_agent/v6".into()),
+            // isolation for recorded cassettes): v7 = ask_agent_policy-v7,
+            // task-specific search order and bilingual concept retrieval.
+            cache_namespace: Some("ask_agent/v7".into()),
         };
         let reply = match client.call(&request) {
             Ok(r) => r,

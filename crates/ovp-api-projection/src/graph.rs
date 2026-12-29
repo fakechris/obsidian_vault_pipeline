@@ -2055,6 +2055,7 @@ mod tests {
             sources: cases
                 .iter()
                 .map(|(case, sha, title)| SourceRow {
+                    link_titles: Vec::new(),
                     sha256: (*sha).into(),
                     status: SourceStatus::Processed,
                     title: Some((*title).into()),
@@ -2148,6 +2149,7 @@ mod tests {
         let mut model = model_for_cases(&[("case1", "sha1", "Source One")]);
         // A source the index knows but no crystal claim cites.
         model.sources.push(ovp_index::SourceRow {
+            link_titles: Vec::new(),
             sha256: "freshsha".into(),
             status: ovp_index::SourceStatus::Processed,
             title: Some("Fresh Source".into()),
@@ -2210,6 +2212,7 @@ mod tests {
         let records = sample_records();
         let mut model = model_for_cases(&[("case1", "sha1", "Source One")]);
         model.sources.push(ovp_index::SourceRow {
+            link_titles: Vec::new(),
             sha256: "freshsha".into(),
             status: ovp_index::SourceStatus::Processed,
             title: Some("Fresh Source".into()),

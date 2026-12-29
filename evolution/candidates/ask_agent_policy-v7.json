@@ -1,0 +1,25 @@
+{
+  "kind": "ovp.evolution.candidate/v1",
+  "id": "ask_agent_policy-v7",
+  "base_version": "v6",
+  "target_version": "v7",
+  "surface": "prompt",
+  "component": "prompt.ask_agent_policy",
+  "hypothesis": "A single task-dependent first-tool rule and separate translated concept searches resolve the conflicting source lookup instructions. Compare policy contracts on synthetic bilingual and checklist tasks. Live model adherence requires separate evaluation.",
+  "predicted_delta": {
+    "consistent_source_first_instructions": {
+      "baseline": 0,
+      "target": 1
+    }
+  },
+  "guardrails": {
+    "accepted_without_quote": 0
+  },
+  "eval_plan": {
+    "replay_set": "crates/ovp-memory/src/agent_policy.rs",
+    "paired_sources": 2,
+    "soak": false
+  },
+  "rollback": "Revert ask_agent_policy-v7 changes and restore previous component behavior. Keep historical reports and invalidate affected caches.",
+  "ablation_required": false
+}
