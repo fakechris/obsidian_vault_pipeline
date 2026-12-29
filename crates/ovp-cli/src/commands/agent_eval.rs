@@ -40,7 +40,6 @@ pub fn run(args: AgentEvalArgs) -> Result<(), CliError> {
     }
     let model = ovp_index::read_index(&args.vault_root).map_err(CliError::Io)?;
     let catalog = Catalog::new(&model);
-    let replay = args.replay_transcript.is_some();
     let rows = if let Some(path) = &args.replay_transcript {
         let (session, events) = read_turn(path)?;
         let Some(Event::TurnStarted { question, .. }) = events.first() else {
@@ -55,13 +54,37 @@ pub fn run(args: AgentEvalArgs) -> Result<(), CliError> {
         qrels.truncate(args.max_questions);
         run_live(&args, &qrels, &catalog)?
     };
-    let mut summary = summarize(&rows);
+    write_report(
+        &args,
+        model.built_at.as_deref(),
+        model.run_id.as_deref(),
+        &rows,
+    )
+}
+
+fn write_report(
+    args: &AgentEvalArgs,
+    built_at: Option<&str>,
+    run_id: Option<&str>,
+    rows: &[Value],
+) -> Result<(), CliError> {
+    let replay = args.replay_transcript.is_some();
+    let mut summary = summarize(rows);
     if !replay {
-        let after = ovp_index::read_index(&args.vault_root).map_err(CliError::Io)?;
-        let stable = model.run_id.is_some()
-            && model.built_at.is_some()
-            && model.run_id == after.run_id
-            && model.built_at == after.built_at;
+        // Paid turns have already finished. Keep their diagnostics even if
+        // the final generation check can no longer read the index.
+        let stable = match ovp_index::read_index(&args.vault_root) {
+            Ok(after) => {
+                run_id.is_some()
+                    && built_at.is_some()
+                    && run_id == after.run_id.as_deref()
+                    && built_at == after.built_at.as_deref()
+            }
+            Err(error) => {
+                summary["index_read_error"] = json!(error);
+                false
+            }
+        };
         let degraded = rows
             .iter()
             .flat_map(|r| r["tools"].as_array().into_iter().flatten())
@@ -78,7 +101,7 @@ pub fn run(args: AgentEvalArgs) -> Result<(), CliError> {
     let report = json!({
         "schema":"ovp.retrieval_eval.agent_eval/v2",
         "mode": if replay {"transcript_replay"} else {"live"},
-        "scoring_generation":{"built_at":model.built_at, "run_id":model.run_id},
+        "scoring_generation":{"built_at":built_at, "run_id":run_id},
         "summary":summary,"per_question":rows,
     });
     std::fs::write(
@@ -563,6 +586,27 @@ mod tests {
         assert_eq!(r["needs_review"], true);
         let hit = score(&q, &c, "session", &turn("final", "[source:abce]")).unwrap();
         assert_eq!(hit["grade3_cited"], true);
+    }
+
+    #[test]
+    fn lost_index_after_live_turn_preserves_invalid_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = AgentEvalArgs {
+            vault_root: dir.path().join("missing"),
+            qrels: dir.path().join("qrels"),
+            ids: vec![],
+            out: dir.path().join("report.json"),
+            max_questions: 1,
+            replay_transcript: None,
+        };
+        let rows = [json!({"id":"finished", "tools":[]})];
+        assert!(write_report(&args, Some("date"), Some("run"), &rows).is_err());
+        let report: Value = serde_json::from_slice(&std::fs::read(args.out).unwrap()).unwrap();
+        assert_eq!(report["per_question"][0]["id"], "finished");
+        assert_eq!(report["summary"]["completed"], 1);
+        assert_eq!(report["summary"]["fts_valid"], false);
+        assert_eq!(report["summary"]["complete"], false);
+        assert!(report["summary"]["index_read_error"].is_string());
     }
 
     #[test]

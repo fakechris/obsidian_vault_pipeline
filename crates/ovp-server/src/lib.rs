@@ -519,6 +519,13 @@ impl AppState {
     /// degrades to `None` here (the server must keep serving); `doctor` is the
     /// fail-loud gate for corruption.
     fn current_last_run(&self) -> Option<LastRunModel> {
+        // A killed process cannot update the heartbeat mtime. Re-probe
+        // cached running records for both the banner and repair admission.
+        let cached_running = self.last_run.read().unwrap().data.as_ref()
+            .is_some_and(|run| run.status == "running");
+        if cached_running {
+            return read_last_run_model(&self.vault_root).ok().flatten();
+        }
         let path = self.last_run_path();
         // The heartbeat is a few hundred bytes — unwrapping the Arc with a
         // clone keeps every caller's `ops.last_run: Option<LastRunModel>`
@@ -9114,6 +9121,30 @@ mod tests {
         assert!(claims[1].get("claim_zh").is_none(), "stale zh must not splice");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repair_rechecks_running_heartbeat_even_when_mtime_is_unchanged() {
+        let root = temp_root("repair-heartbeat");
+        let vault = root.join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let st = state(vault.clone(), None);
+        let (_guard, warning) = ovp_daily::HeartbeatGuard::start(&vault, "test-repair");
+        assert!(warning.is_none());
+        let path = st.last_run_path();
+        let stamp = mtime_of(&path).unwrap();
+        assert_eq!(st.current_last_run().unwrap().status, "running");
+        assert_eq!(handle_index_rebuild_start(&st).status_code(), 409);
+
+        // Simulate a vanished owner while keeping the cache key unchanged.
+        let mut hb: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        hb["pid"] = serde_json::json!(0);
+        std::fs::write(&path, hb.to_string()).unwrap();
+        set_mtime(&path, stamp);
+        assert_eq!(mtime_of(&path), Some(stamp));
+        assert_eq!(st.current_last_run().unwrap().status, "aborted");
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

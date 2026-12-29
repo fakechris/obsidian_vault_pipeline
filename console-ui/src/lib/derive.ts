@@ -1687,6 +1687,32 @@ export function indexHealth(
   return 'ok';
 }
 
+export type RepairPhase = 'idle' | 'starting' | 'polling' | 'verified';
+type RepairResult = NonNullable<IndexModel['index_rebuild']>['last'];
+
+export function repairFailure(last: RepairResult): string {
+  return last?.error || last?.stderr_tail || `exit ${last?.exit ?? '?'}`;
+}
+
+export function indexBanner(
+  issue: string | null | undefined,
+  phase: RepairPhase,
+  rebuild: IndexModel['index_rebuild'],
+  failure: string | null,
+) {
+  const health = indexHealth(issue, phase === 'starting' || phase === 'polling' || !!rebuild?.running);
+  if (phase === 'verified') {
+    // Wait for a fresh model to confirm the previous issue is gone.
+    return { state: health === 'ok' ? 'verified' : 'rebuilding' } as const;
+  }
+  if (health !== 'error') return { state: health } as const;
+  const message = issue === 'missing' ? 'indexHealth.missing'
+    : issue === 'stale' ? 'indexHealth.stale' : 'indexHealth.error';
+  const last = rebuild?.last;
+  const error = failure ?? (last?.ok === false ? repairFailure(last) : null);
+  return { state: 'error', message, error } as const;
+}
+
 /** Knowledge-wall sort control: by claim count, theme name, or the theme's
  * created/updated day, either direction. Ties always break by name asc so
  * the order is deterministic under every mode; the default ('count'/'desc')
