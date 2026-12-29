@@ -28,6 +28,12 @@ describe('indexBanner', () => {
     expect(indexBanner(null, 'idle', undefined, null).state).toBe('ok');
   });
 
+  it('reports a failed attempt separately when the previous index remains healthy', () => {
+    expect(indexBanner(null, 'idle', undefined, 'write failed')).toEqual({
+      state: 'failed', error: 'write failed',
+    });
+  });
+
   it('distinguishes missing, stale and unreadable indexes and prefers the latest error', () => {
     const rebuild = { running: false, last: { ok: false, exit: 0, error: 'verification failed' } };
     expect(indexBanner('missing', 'idle', rebuild, null)).toEqual({

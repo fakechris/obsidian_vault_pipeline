@@ -58,6 +58,12 @@ export default function IndexHealthBanner() {
     return () => window.clearTimeout(timer);
   }, [phase]);
 
+  useEffect(() => {
+    if (banner.state !== 'failed') return;
+    const timer = window.setTimeout(() => setFailure(null), 10_000);
+    return () => window.clearTimeout(timer);
+  }, [banner.state, failure]);
+
   const start = async () => {
     setFailure(null);
     setRetrying(false);
@@ -72,6 +78,13 @@ export default function IndexHealthBanner() {
     }
   };
 
+  if (banner.state === 'failed') {
+    return (
+      <div className="index-health warn" role="alert">
+        {t('indexHealth.rebuildFailed', { err: banner.error })}
+      </div>
+    );
+  }
   if (banner.state === 'error') {
     const { message, error } = banner;
     return (

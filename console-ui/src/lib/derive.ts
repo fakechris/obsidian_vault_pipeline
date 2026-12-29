@@ -1705,6 +1705,9 @@ export function indexBanner(
     // Wait for a fresh model to confirm the previous issue is gone.
     return { state: health === 'ok' ? 'verified' : 'rebuilding' } as const;
   }
+  // A usable previous projection can survive a failed repair. Report the
+  // attempt separately without declaring the current index unreadable.
+  if (health === 'ok' && failure) return { state: 'failed', error: failure } as const;
   if (health !== 'error') return { state: health } as const;
   const message = issue === 'missing' ? 'indexHealth.missing'
     : issue === 'stale' ? 'indexHealth.stale' : 'indexHealth.error';

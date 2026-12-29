@@ -1854,6 +1854,11 @@ fn verify_index_repair(root: &Path) -> Result<(), String> {
     if let Some(issue) = search_index_issue(root, &model) {
         return Err(format!("SQLite FTS: {issue}"));
     }
+    // Two builds can share second-resolution generation stamps. Only on
+    // explicit repair, compare the complete projections as --verify-sqlite
+    // does, including the evidence that backs cards and units.
+    let evidence = read_evidence(root)?;
+    ovp_index::sqlite::verify_shadow(root, &model, Some(&evidence))?;
     Ok(())
 }
 
@@ -2991,6 +2996,7 @@ fn handle_model(state: &AppState) -> Response<std::io::Cursor<Vec<u8>>> {
             None
         } else {
             search_index_issue(&state.vault_root, &model)
+                .or_else(|| (!state.sqlite_is_newest()).then_some("stale"))
         };
         obj.insert("search_index_issue".into(), serde_json::json!(issue));
         obj.insert(
@@ -9169,6 +9175,15 @@ mod tests {
         rebuild();
         verify_index_repair(&vault).unwrap();
         assert!(status()["search_index_issue"].is_null());
+        // Same generation metadata, different content, last-good DB retained.
+        let mut changed = evidence.clone();
+        changed.date = "2026-03-04".into();
+        ovp_index::write_evidence(&vault, &changed).unwrap();
+        set_mtime(&evidence_path(&vault), SystemTime::now() + Duration::from_secs(1));
+        assert_eq!(status()["search_index_issue"], "stale");
+        assert!(verify_index_repair(&vault).is_err());
+        ovp_index::write_evidence(&vault, &evidence).unwrap();
+        verify_index_repair(&vault).unwrap();
         std::fs::remove_file(&db).unwrap();
         assert_eq!(status()["sqlite_error"], "missing");
         std::fs::write(&db, "broken").unwrap();
