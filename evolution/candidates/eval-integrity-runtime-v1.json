@@ -1,0 +1,43 @@
+{
+  "kind": "ovp.evolution.candidate/v1",
+  "id": "eval-integrity-runtime-v1",
+  "base_version": "paired-retrieval/v1",
+  "target_version": "evaluation-integrity/v1",
+  "surface": "runtime",
+  "component": "runtime.evolve_ab",
+  "hypothesis": "Separating incomplete turns, unjudged evidence and scan diagnostics in the evaluation harness eliminates false successes on known failed transcripts and keeps frozen retrieval ranks reproducible. The paired smoke tests retrieval compatibility only. Offline transcript replays and Rust tests measure scoring correctness.",
+  "predicted_delta": {
+    "model_error_scored_as_completed": {
+      "baseline": 1,
+      "target": 0
+    },
+    "silent_scan_fallbacks": {
+      "baseline": 1,
+      "target": 0
+    },
+    "conflicting_gold_questions": {
+      "baseline": 1,
+      "target": 0
+    }
+  },
+  "guardrails": {
+    "accepted_without_quote": 0
+  },
+  "eval_plan": {
+    "replay_set": "fixtures/evolution/retrieval-smoke",
+    "paired_sources": 2,
+    "soak": false,
+    "paired_run": {
+      "runner": "retrieval",
+      "fixture_dir": "fixtures/evolution/retrieval-smoke",
+      "control_query_mode": "verbatim",
+      "candidate_query_mode": "terms",
+      "k": 1,
+      "min_mean_recall_delta": 0.0,
+      "timeout_seconds": 60,
+      "expected_questions": 2
+    }
+  },
+  "rollback": "Revert only the evaluation harness and restore the quarantined duplicate to its original gold path for historical comparisons. Preserve old reports. No Ask policy, prompt or ledger writes.",
+  "ablation_required": false
+}

@@ -37,6 +37,7 @@ pub struct RetrievalEvalArgs {
     /// extraction (request-noise stripped) — the fast-planner EXPERIMENT arm,
     /// eval-only, not production behavior.
     pub query_mode: QueryMode,
+    pub require_fts: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,18 +51,18 @@ pub enum QueryMode {
 /// report carries per-confidence counts so a draft-heavy run cannot read
 /// as a gold verdict.
 #[derive(Debug, Deserialize)]
-struct Qrel {
+pub(super) struct Qrel {
     schema: String,
-    id: String,
-    question: String,
+    pub(super) id: String,
+    pub(super) question: String,
     #[serde(default)]
-    language: Option<String>,
+    pub(super) language: Option<String>,
     #[serde(default)]
-    class: Option<String>,
+    pub(super) class: Option<String>,
     #[serde(default)]
-    relevant: Vec<Relevant>,
+    pub(super) relevant: Vec<Relevant>,
     #[serde(default)]
-    no_answer: bool,
+    pub(super) no_answer: bool,
     #[serde(default)]
     confidence: Option<String>,
     /// Adjudicated tool filters (v9): a date window the question's wording
@@ -81,13 +82,11 @@ struct QrelFilters {
 }
 
 #[derive(Debug, Deserialize)]
-struct Relevant {
-    surface: String,
-    id: String,
+pub(super) struct Relevant {
+    pub(super) surface: String,
+    pub(super) id: String,
     #[serde(default)]
-    // Read only under cfg(test) (qrel well-formedness check); kept for schema fidelity.
-    #[allow(dead_code)]
-    grade: Option<u8>,
+    pub(super) grade: Option<u8>,
 }
 
 #[derive(Debug, Serialize)]
@@ -110,6 +109,10 @@ struct QuestionReport {
     /// For no_answer records: hits any tool returned (should be noise-only).
     hits_returned: usize,
     tool_errors: Vec<String>,
+    /// Recall if each tool has its own top-k budget, unlike a single interleaved top-k.
+    any_tool_source_recall: BTreeMap<String, f64>,
+    /// Answer-bearing sources only. Missing grades are not inferred.
+    grade3_union_recall: BTreeMap<String, f64>,
     /// Ordered source identities returned by each actual tool, so a paired
     /// evaluator can recompute recall against frozen qrels instead of trusting
     /// precomputed aggregate metrics.
@@ -139,9 +142,10 @@ pub fn embed_probe(vault_root: PathBuf, queries: PathBuf, out: PathBuf) -> Resul
     )
     .map_err(|e| CliError::Io(format!("parsing {}: {e}", queries.display())))?;
 
-    let model = ovp_index::read_index(&vault_root).map_err(|e| CliError::Io(format!("index: {e}")))?;
-    let evidence =
-        ovp_index::read_evidence(&vault_root).map_err(|e| CliError::Io(format!("evidence: {e}")))?;
+    let model =
+        ovp_index::read_index(&vault_root).map_err(|e| CliError::Io(format!("index: {e}")))?;
+    let evidence = ovp_index::read_evidence(&vault_root)
+        .map_err(|e| CliError::Io(format!("evidence: {e}")))?;
     let cache_dir = vault_root.join(".ovp/cache/embeddings");
 
     // (source_id, doc text, via) — titles for every source, plus each card's
@@ -155,7 +159,11 @@ pub fn embed_probe(vault_root: PathBuf, queries: PathBuf, out: PathBuf) -> Resul
     }
     for c in &evidence.cards {
         if let Some(sid) = &c.source_sha256 {
-            docs.push((sid.clone(), document_text(&c.title, &c.content, 400), "card"));
+            docs.push((
+                sid.clone(),
+                document_text(&c.title, &c.content, 400),
+                "card",
+            ));
         }
     }
 
@@ -170,17 +178,29 @@ pub fn embed_probe(vault_root: PathBuf, queries: PathBuf, out: PathBuf) -> Resul
             None => miss_idx.push(i),
         }
     }
-    eprintln!("docs={} cache_hits={} misses={}", docs.len(), docs.len() - miss_idx.len(), miss_idx.len());
+    eprintln!(
+        "docs={} cache_hits={} misses={}",
+        docs.len(),
+        docs.len() - miss_idx.len(),
+        miss_idx.len()
+    );
     for chunk in miss_idx.chunks(256) {
         let texts: Vec<String> = chunk.iter().map(|i| docs[*i].1.clone()).collect();
         let embedded = embedder.embed(&texts).map_err(CliError::Io)?;
         for (j, i) in chunk.iter().enumerate() {
             let sha = cache::text_sha256(&docs[*i].1);
-            cache::store(&cache_dir, &sha, EMBED_MODEL_ID, &embedded[j])
-                .map_err(CliError::Io)?;
+            cache::store(&cache_dir, &sha, EMBED_MODEL_ID, &embedded[j]).map_err(CliError::Io)?;
             vectors[*i] = Some(embedded[j].clone());
         }
-        eprintln!("embedded {}/{}", miss_idx.iter().position(|x| x == chunk.last().unwrap()).unwrap() + 1, miss_idx.len());
+        eprintln!(
+            "embedded {}/{}",
+            miss_idx
+                .iter()
+                .position(|x| x == chunk.last().unwrap())
+                .unwrap()
+                + 1,
+            miss_idx.len()
+        );
     }
 
     let mut report = Vec::new();
@@ -200,8 +220,10 @@ pub fn embed_probe(vault_root: PathBuf, queries: PathBuf, out: PathBuf) -> Resul
                 *entry = (dot, via);
             }
         }
-        let mut ranked: Vec<(&str, f32, &'static str)> =
-            best.into_iter().map(|(sid, (s, via))| (sid, s, via)).collect();
+        let mut ranked: Vec<(&str, f32, &'static str)> = best
+            .into_iter()
+            .map(|(sid, (s, via))| (sid, s, via))
+            .collect();
         ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         report.push(json!({
             "id": q.id,
@@ -279,9 +301,40 @@ pub fn run(args: RetrievalEvalArgs) -> Result<(), CliError> {
         rows.push(score_question(&mut tools, q, &ks, limit, args.query_mode));
     }
 
+    let mut issues = Vec::new();
+    let mut lane_counts = BTreeMap::new();
+    for r in &rows {
+        for name in ["search_sources", "search_evidence", "search_claims"] {
+            let lane = r.lanes.get(name).map(String::as_str).unwrap_or("missing");
+            *lane_counts.entry(lane.to_string()).or_insert(0usize) += 1;
+            if lane != "fts" {
+                issues.push(format!("{} {name}: {lane}", r.id));
+            }
+        }
+        issues.extend(r.tool_errors.iter().cloned());
+    }
+    let end_generation = ovp_index::read_index(&args.vault_root)
+        .map(|m| json!({"built_at": m.built_at, "run_id": m.run_id}))
+        .unwrap_or(Value::Null);
+    if generation != end_generation
+        || generation["built_at"].is_null()
+        || generation["run_id"].is_null()
+    {
+        issues.push("missing or changed index generation".to_string());
+    }
+    let valid = issues.is_empty();
     let mut report = assemble_report(&qrels, rows, &ks, args.query_mode);
     if let Some(map) = report.as_object_mut() {
         map.insert("generation".into(), generation);
+    }
+    report["fts_valid"] = json!(valid);
+    report["lane_counts"] = json!(lane_counts);
+    report["fts_issues"] = json!(issues);
+    if !valid {
+        eprintln!(
+            "WARNING: invalid FTS baseline ({:?}); see fts_issues. Check ovp2 index --verify-sqlite and OVP_ASK_FTS.",
+            lane_counts
+        );
     }
     let text = serde_json::to_string_pretty(&report)
         .map_err(|e| CliError::Io(format!("serializing report: {e}")))?;
@@ -297,10 +350,15 @@ pub fn run(args: RetrievalEvalArgs) -> Result<(), CliError> {
         }
         None => println!("{text}"),
     }
+    if args.require_fts && !valid {
+        return Err(CliError::Io(
+            "FTS required; diagnostic report retained".into(),
+        ));
+    }
     Ok(())
 }
 
-fn load_qrels(path: &PathBuf) -> Result<Vec<Qrel>, CliError> {
+pub(super) fn load_qrels(path: &PathBuf) -> Result<Vec<Qrel>, CliError> {
     let mut files = Vec::new();
     if path.is_dir() {
         for entry in std::fs::read_dir(path)
@@ -337,13 +395,33 @@ fn load_qrels(path: &PathBuf) -> Result<Vec<Qrel>, CliError> {
         }
         out.push(q);
     }
+    let mut questions = BTreeMap::new();
+    let mut ids = std::collections::BTreeSet::new();
+    for q in &out {
+        if !ids.insert(&q.id) || q.id.trim().is_empty() || q.question.trim().is_empty() {
+            return Err(CliError::Io(format!("empty or duplicate qrel: {}", q.id)));
+        }
+        let normalized = q.question.split_whitespace().collect::<Vec<_>>().join(" ");
+        if let Some(previous) = questions.insert(normalized, &q.id) {
+            return Err(CliError::Io(format!(
+                "duplicate question: {previous} and {}",
+                q.id
+            )));
+        }
+        if q.no_answer && !q.relevant.is_empty() {
+            return Err(CliError::Io(format!(
+                "negative has relevant evidence: {}",
+                q.id
+            )));
+        }
+    }
     Ok(out)
 }
 
 /// Run one tool and return (ordered candidate source ids, ordered claim
 /// ids+keys, lane, error). A failed tool scores 0 recall but is REPORTED —
 /// a crash must not read as "no relevant documents".
-fn run_tool(
+pub(super) fn run_tool(
     tools: &mut VaultTools,
     name: &str,
     input: Value,
@@ -352,8 +430,16 @@ fn run_tool(
         ToolOutcome::Ok(raw) => {
             let v: Value = match serde_json::from_str::<Value>(&raw) {
                 Ok(v) if v.get("hits").is_some_and(Value::is_array) => v,
-                _ => return (Vec::new(), Vec::new(), None,
-                    Some(format!("{name}: invalid tool result; expected JSON hits array"))),
+                _ => {
+                    return (
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                        Some(format!(
+                            "{name}: invalid tool result; expected JSON hits array"
+                        )),
+                    );
+                }
             };
             let lane = v["lane"].as_str().map(str::to_string);
             let mut sources = Vec::new();
@@ -361,14 +447,16 @@ fn run_tool(
             if let Some(hits) = v["hits"].as_array() {
                 for hit in hits {
                     if let Some(sid) = hit["source_id"].as_str()
-                        && !sources.contains(&sid.to_string()) {
-                            sources.push(sid.to_string());
-                        }
+                        && !sources.contains(&sid.to_string())
+                    {
+                        sources.push(sid.to_string());
+                    }
                     for key in ["claim_key", "claim_id"] {
                         if let Some(cid) = hit[key].as_str()
-                            && !claims.contains(&cid.to_string()) {
-                                claims.push(cid.to_string());
-                            }
+                            && !claims.contains(&cid.to_string())
+                        {
+                            claims.push(cid.to_string());
+                        }
                     }
                     if let Some(sids) = hit["source_ids"].as_array() {
                         for sid in sids.iter().filter_map(Value::as_str) {
@@ -516,9 +604,10 @@ fn round_robin_union(lists: &[Vec<String>]) -> Vec<String> {
     for i in 0..max_len {
         for list in lists {
             if let Some(id) = list.get(i)
-                && !out.contains(id) {
-                    out.push(id.clone());
-                }
+                && !out.contains(id)
+            {
+                out.push(id.clone());
+            }
         }
     }
     out
@@ -529,10 +618,7 @@ fn recall_at(golds: &[String], ranked: &[String], k: usize) -> f64 {
         return 0.0;
     }
     let top: Vec<&String> = ranked.iter().take(k).collect();
-    let hit = golds
-        .iter()
-        .filter(|g| top.contains(g))
-        .count();
+    let hit = golds.iter().filter(|g| top.contains(g)).count();
     hit as f64 / golds.len() as f64
 }
 
@@ -606,11 +692,31 @@ fn score_question(
                 .collect();
         }
     }
+    let mut any_tool_source_recall = BTreeMap::new();
+    let mut grade3_union_recall = BTreeMap::new();
     if !gold_sources.is_empty() {
-        // Round-robin interleave, NOT concatenation: one noisy tool must not
-        // fill the union's top-k and make the union score BELOW its best
-        // member (rank i from every tool precedes rank i+1 from any).
+        // Interleaving can push an individual tool's hit below k.
         let union_sources = round_robin_union(&per_tool_sources);
+        let grade3: Vec<_> = q
+            .relevant
+            .iter()
+            .filter(|r| r.surface == "source" && r.grade == Some(3))
+            .map(|r| r.id.clone())
+            .collect();
+        for &k in ks {
+            let hits = gold_sources
+                .iter()
+                .filter(|id| {
+                    per_tool_sources
+                        .iter()
+                        .any(|list| list.iter().take(k).any(|s| s == *id))
+                })
+                .count();
+            any_tool_source_recall.insert(format!("@{k}"), hits as f64 / gold_sources.len() as f64);
+            if !grade3.is_empty() {
+                grade3_union_recall.insert(format!("@{k}"), recall_at(&grade3, &union_sources, k));
+            }
+        }
         let per_k: BTreeMap<String, f64> = ks
             .iter()
             .map(|k| {
@@ -638,6 +744,8 @@ fn score_question(
         hits_returned,
         tool_errors,
         source_ranks,
+        any_tool_source_recall,
+        grade3_union_recall,
     }
 }
 
@@ -744,7 +852,7 @@ mod tests {
         ];
         const SURFACES: [&str; 5] = ["source", "claim", "card", "unit", "chunk"];
 
-        for (set, expected) in [("gold", 34usize), ("holdout", 10usize)] {
+        for (set, expected) in [("gold", 33usize), ("holdout", 10usize)] {
             let qrels = load_qrels(&qrels_dir(set)).expect(set);
             // An exact count, not `> 0`: a prefix whitelist once silently
             // dropped the `s-*` half of this set and the run still reported
@@ -795,7 +903,11 @@ mod tests {
         let gold_ids: std::collections::BTreeSet<&str> =
             gold.iter().map(|q| q.id.as_str()).collect();
         for q in &holdout {
-            assert!(!gold_ids.contains(q.id.as_str()), "id {} in both sets", q.id);
+            assert!(
+                !gold_ids.contains(q.id.as_str()),
+                "id {} in both sets",
+                q.id
+            );
         }
         // Also compare the questions themselves: renumbering a duplicate would
         // sail past an id check while leaking the same judgement.
@@ -868,6 +980,59 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_questions_cannot_carry_opposite_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        for (id, question, negative) in [("a", "a b", true), ("b", " a  b ", false)] {
+            qrel_json(
+                dir.path(),
+                &format!("{id}.json"),
+                json!({
+                    "schema":"ovp.retrieval_eval.qrel/v1","id":id,"question":question,"no_answer":negative,
+                    "relevant": if negative {json!([])} else {json!([{"surface":"source","id":"abc"}])}
+                }),
+            );
+        }
+        assert!(
+            load_qrels(&dir.path().to_owned())
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate question")
+        );
+    }
+
+    #[test]
+    fn strict_mode_keeps_scan_diagnostics_but_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        write_vault(
+            dir.path(),
+            vec![source_row("aaa", "Retrieval evaluation notes")],
+        );
+        let qrels = qrel_json(
+            dir.path(),
+            "q.json",
+            json!({
+                "schema":"ovp.retrieval_eval.qrel/v1","id":"one","question":"retrieval",
+                "relevant":[{"surface":"source","id":"aaa","grade":2}]
+            }),
+        );
+        let path = dir.path().join("diagnostic.json");
+        let result = run(RetrievalEvalArgs {
+            vault_root: dir.path().to_owned(),
+            qrels,
+            ks: vec![1],
+            gold_only: false,
+            out: Some(path.clone()),
+            query_mode: QueryMode::Verbatim,
+            require_fts: true,
+        });
+        assert!(result.is_err());
+        let report: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(report["fts_valid"], false);
+        assert_eq!(report["lane_counts"]["scan"], 3);
+        assert_eq!(report["per_question"][0]["grade3_union_recall"], json!({}));
+    }
+
+    #[test]
     fn recall_at_scores_prefix_membership() {
         let golds = vec!["a".to_string(), "b".to_string()];
         let ranked = vec!["x".to_string(), "a".to_string(), "b".to_string()];
@@ -894,9 +1059,7 @@ mod tests {
         assert_eq!(extract_terms("帮我找一篇文章"), "帮我找一篇文章");
     }
 
-    /// A noisy first tool must not bury a later tool's rank-0 hit: the
-    /// union interleaves by rank, so the union@k can never read below a
-    /// member tool's @1 hit at k >= member count.
+    /// Ranks interleave before duplicate removal.
     #[test]
     fn union_interleaves_round_robin_with_dedup() {
         let noisy: Vec<String> = (0..5).map(|i| format!("noise{i}")).collect();
@@ -959,6 +1122,8 @@ mod tests {
 
         let hit = &rows[0];
         assert_eq!(hit.gold_sources, 1);
+        assert_eq!(hit.any_tool_source_recall["@10"], 1.0);
+        assert_eq!(hit.grade3_union_recall["@10"], 1.0);
         assert_eq!(hit.source_recall["union"]["@10"], 1.0);
         assert_eq!(hit.source_recall["search_sources"]["@10"], 1.0);
         assert!(hit.tool_errors.is_empty(), "errors: {:?}", hit.tool_errors);
