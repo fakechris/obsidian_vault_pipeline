@@ -519,6 +519,13 @@ impl AppState {
     /// degrades to `None` here (the server must keep serving); `doctor` is the
     /// fail-loud gate for corruption.
     fn current_last_run(&self) -> Option<LastRunModel> {
+        // A killed process cannot update the heartbeat mtime. Re-probe
+        // cached running records for both the banner and repair admission.
+        let cached_running = self.last_run.read().unwrap().data.as_ref()
+            .is_some_and(|run| run.status == "running");
+        if cached_running {
+            return read_last_run_model(&self.vault_root).ok().flatten();
+        }
         let path = self.last_run_path();
         // The heartbeat is a few hundred bytes — unwrapping the Arc with a
         // clone keeps every caller's `ops.last_run: Option<LastRunModel>`
@@ -1817,6 +1824,44 @@ fn handle_publish_status(state: &AppState) -> Response<std::io::Cursor<Vec<u8>>>
 /// Jobs the portal may trigger — the registry's built-ins.
 const MANUAL_RUN_JOBS: &[&str] = &["daily", "crystallize"];
 
+/// A missing or older shadow skips the SQLite loader entirely. Probe the
+/// actual Ask search surfaces independently, including on a model cache hit.
+fn search_index_issue(root: &Path, model: &IndexModel) -> Option<&'static str> {
+    use ovp_index::sqlite::{FtsSurface, ShadowReader, sqlite_path};
+    let Ok(path) = sqlite_path(root) else { return Some("unreadable") };
+    if matches!(path.try_exists(), Ok(false)) {
+        return Some("missing");
+    }
+    let Ok(reader) = ShadowReader::open(root) else { return Some("unreadable") };
+    let Ok((built_at, run_id)) = reader.generation() else { return Some("unreadable") };
+    if built_at != model.built_at.as_deref().unwrap_or_default()
+        || run_id != model.run_id.as_deref().unwrap_or_default()
+    {
+        return Some("stale");
+    }
+    // Use a deliberately rare term so the probe doesn't rank common words.
+    for surface in [FtsSurface::Sources, FtsSurface::Claims, FtsSurface::Cards, FtsSurface::Units] {
+        if reader.fts_search(surface, "ovpindexhealthprobe", 1).is_err() {
+            return Some("unreadable");
+        }
+    }
+    None
+}
+
+fn verify_index_repair(root: &Path) -> Result<(), String> {
+    // The CLI can succeed on JSON alone, logging a warning on shadow failure.
+    let model = read_index(root)?;
+    if let Some(issue) = search_index_issue(root, &model) {
+        return Err(format!("SQLite FTS: {issue}"));
+    }
+    // Two builds can share second-resolution generation stamps. Only on
+    // explicit repair, compare the complete projections as --verify-sqlite
+    // does, including the evidence that backs cards and units.
+    let evidence = read_evidence(root)?;
+    ovp_index::sqlite::verify_shadow(root, &model, Some(&evidence))?;
+    Ok(())
+}
+
 fn handle_index_rebuild_status(state: &AppState) -> Response<std::io::Cursor<Vec<u8>>> {
     let rebuild = state.index_rebuild.lock().unwrap_or_else(|e| e.into_inner());
     let body = serde_json::json!({"running": rebuild.running, "last": rebuild.last});
@@ -1830,6 +1875,9 @@ fn handle_index_rebuild_status(state: &AppState) -> Response<std::io::Cursor<Vec
 /// last-good untouched; success is picked up by the mtime stamps on the next
 /// request, no cache poke needed.
 fn handle_index_rebuild_start(state: &AppState) -> Response<std::io::Cursor<Vec<u8>>> {
+    if state.current_last_run().is_some_and(|run| run.status == "running") {
+        return json_response(409, r#"{"error":"a pipeline run is already in progress","code":"run_in_progress"}"#);
+    }
     {
         let mut slot = state.index_rebuild.lock().unwrap_or_else(|e| e.into_inner());
         if slot.running {
@@ -1867,8 +1915,14 @@ fn handle_index_rebuild_start(state: &AppState) -> Response<std::io::Cursor<Vec<
                     .rev()
                     .collect::<Vec<_>>()
                     .join("\n");
+                let verification_error = if out.status.success() {
+                    verify_index_repair(&vault_root).err()
+                } else {
+                    None
+                };
                 serde_json::json!({
-                    "ok": out.status.success(),
+                    "ok": out.status.success() && verification_error.is_none(),
+                    "error": verification_error,
                     "exit": out.status.code(),
                     "stderr_tail": tail,
                 })
@@ -2937,12 +2991,17 @@ fn handle_model(state: &AppState) -> Response<std::io::Cursor<Vec<u8>>> {
             "themes_stale_packs".into(),
             serde_json::json!(stale_theme_packs_count(&state.vault_root, &model)),
         );
-        // Repair surface: the last sqlite failure (null when healthy) and
-        // whether a portal-triggered rebuild is in flight — the SPA banner
-        // derives entirely from these plus serving_backend.
+        // Explicit scan mode cannot be repaired by rebuilding a shadow.
+        let issue = if std::env::var("OVP_ASK_FTS").is_ok_and(|v| v == "0") {
+            None
+        } else {
+            search_index_issue(&state.vault_root, &model)
+                .or_else(|| (!state.sqlite_is_newest()).then_some("stale"))
+        };
+        obj.insert("search_index_issue".into(), serde_json::json!(issue));
         obj.insert(
             "sqlite_error".into(),
-            serde_json::json!(*state.sqlite_error.read().unwrap()),
+            serde_json::json!(issue.map(str::to_owned).or_else(|| state.sqlite_error.read().unwrap().clone())),
         );
         {
             let rebuild = state.index_rebuild.lock().unwrap_or_else(|e| e.into_inner());
@@ -9068,6 +9127,74 @@ mod tests {
         assert!(claims[1].get("claim_zh").is_none(), "stale zh must not splice");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repair_rechecks_running_heartbeat_even_when_mtime_is_unchanged() {
+        let root = temp_root("repair-heartbeat");
+        let vault = root.join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let st = state(vault.clone(), None);
+        let (_guard, warning) = ovp_daily::HeartbeatGuard::start(&vault, "test-repair");
+        assert!(warning.is_none());
+        let path = st.last_run_path();
+        let stamp = mtime_of(&path).unwrap();
+        assert_eq!(st.current_last_run().unwrap().status, "running");
+        assert_eq!(handle_index_rebuild_start(&st).status_code(), 409);
+
+        // Simulate a vanished owner while keeping the cache key unchanged.
+        let mut hb: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        hb["pid"] = serde_json::json!(0);
+        std::fs::write(&path, hb.to_string()).unwrap();
+        set_mtime(&path, stamp);
+        assert_eq!(mtime_of(&path), Some(stamp));
+        assert_eq!(st.current_last_run().unwrap().status, "aborted");
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn index_health_detects_fallback_and_verifies_repair() {
+        ovp_index::sqlite::override_cache_base(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.run/stage4-tests-server"),
+        );
+        let root = temp_root("index-repair");
+        let vault = root.join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let model = index_dated("2026-03-03");
+        let evidence = evidence_dated("2026-03-03");
+        ovp_index::write_index(&vault, &model).unwrap();
+        ovp_index::write_evidence(&vault, &evidence).unwrap();
+        let st = state(vault.clone(), None);
+        let status = || body_json(dispatch(&st, Method::Get, "/api/model", ""));
+        let db = ovp_index::sqlite::sqlite_path(&vault).unwrap();
+        assert_eq!(status()["search_index_issue"], "missing");
+        assert!(!db.exists(), "polling must never create a database");
+        assert!(verify_index_repair(&vault).is_err());
+        let rebuild = || ovp_index::sqlite::write_shadow(&vault, &model, Some(&evidence)).unwrap();
+        rebuild();
+        verify_index_repair(&vault).unwrap();
+        assert!(status()["search_index_issue"].is_null());
+        // Same generation metadata, different content, last-good DB retained.
+        let mut changed = evidence.clone();
+        changed.date = "2026-03-04".into();
+        ovp_index::write_evidence(&vault, &changed).unwrap();
+        set_mtime(&evidence_path(&vault), SystemTime::now() + Duration::from_secs(1));
+        assert_eq!(status()["search_index_issue"], "stale");
+        assert!(verify_index_repair(&vault).is_err());
+        ovp_index::write_evidence(&vault, &evidence).unwrap();
+        verify_index_repair(&vault).unwrap();
+        std::fs::remove_file(&db).unwrap();
+        assert_eq!(status()["sqlite_error"], "missing");
+        std::fs::write(&db, "broken").unwrap();
+        assert_eq!(status()["search_index_issue"], "unreadable");
+        rebuild();
+        assert!(status()["sqlite_error"].is_null());
+        ovp_index::write_index(&vault, &index_dated("2026-04-04")).unwrap();
+        set_mtime(&vault.join(".ovp/index/index.json"), SystemTime::now() + Duration::from_secs(3));
+        assert_eq!(status()["search_index_issue"], "stale");
+        assert!(verify_index_repair(&vault).is_err());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

@@ -1,0 +1,21 @@
+{
+  "kind": "ovp.evolution.candidate/v1",
+  "id": "index-health-runtime-v1",
+  "surface": "runtime",
+  "component": "runtime.ask_product_wiring",
+  "base_version": "v2",
+  "target_version": "v3",
+  "hypothesis": "Checking availability and generation at model polling and after manual repair makes a missing shadow visible and prevents a successful child exit masking a failed rebuild. No automatic writes on read and no changes to search ranking.",
+  "predicted_delta": {
+    "silent_missing_shadow": { "baseline": 1, "target": 0 },
+    "false_success_on_missing_output": { "baseline": 1, "target": 0 }
+  },
+  "guardrails": { "accepted_without_quote": 0 },
+  "eval_plan": {
+    "replay_set": "isolated portal fixture with JSON projection and controlled SQLite cache",
+    "paired_sources": 1,
+    "soak": false
+  },
+  "rollback": "Revert the portal model overlay, rebuild postcondition and banner changes. No schema or authoritative state changes.",
+  "ablation_required": false
+}

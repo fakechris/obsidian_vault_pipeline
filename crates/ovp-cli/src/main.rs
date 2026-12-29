@@ -1190,11 +1190,8 @@ enum Cmd {
         #[arg(long)]
         symptom: Vec<String>,
     },
-    /// DEMOTED — M7–M13 substrate, off the blessed path (builds + tests, kept for reference).
-    /// E2E — drive the REAL ask-agent loop over qrel questions (live LLM)
-    /// and measure answer-level quality: citation validity, gold-source
-    /// citation, abstain honesty, rounds/tokens/wall. Requires --features
-    /// anthropic and a configured provider.
+    /// Score completed Ask turns and trace tool calls. Offline replay uses
+    /// a saved transcript. Live evaluation requires FTS and a configured model.
     AgentEval {
         #[arg(long)]
         vault_root: PathBuf,
@@ -1208,6 +1205,9 @@ enum Cmd {
         /// Cost guard: max questions actually run.
         #[arg(long, default_value_t = 10)]
         max_questions: usize,
+        /// Score one saved single-turn Ask transcript locally, without calling a model.
+        #[arg(long)]
+        replay_transcript: Option<PathBuf>,
     },
     /// EXPERIMENT — dense-lane probe (Step 4): embed source titles + card
     /// contents with the local multilingual model, rank sources by cosine
@@ -1240,7 +1240,7 @@ enum Cmd {
     RetrievalEval {
         #[arg(long)]
         vault_root: PathBuf,
-        /// A qrel JSON file or a directory of `q-*.json` files.
+        /// A qrel JSON file or a directory of qrel JSON files.
         #[arg(long)]
         qrels: PathBuf,
         /// Recall cutoffs (repeatable). Default: 10, 20.
@@ -1256,6 +1256,9 @@ enum Cmd {
         /// (the fast-planner experiment arm).
         #[arg(long, default_value = "verbatim")]
         query_mode: String,
+        /// Exit nonzero after writing diagnostics for scan, tool errors or generation drift.
+        #[arg(long)]
+        require_fts: bool,
     },
     /// Read-only RAG retrieval (L6) over the canonical store + knowledge index +
     /// evergreen notes. Scores the query, ranks, and prints a bounded context.
@@ -2707,6 +2710,7 @@ fn main() -> ExitCode {
             ids,
             out,
             max_questions,
+            replay_transcript,
         } => {
             use commands::agent_eval::AgentEvalArgs;
             commands::agent_eval::run(AgentEvalArgs {
@@ -2715,6 +2719,7 @@ fn main() -> ExitCode {
                 ids,
                 out,
                 max_questions,
+                replay_transcript,
             })
         }
         Cmd::EmbedProbe {
@@ -2734,6 +2739,7 @@ fn main() -> ExitCode {
             gold_only,
             out,
             query_mode,
+            require_fts,
         } => {
             use commands::retrieval_eval::{QueryMode, RetrievalEvalArgs};
             let mode = match query_mode.as_str() {
@@ -2751,6 +2757,7 @@ fn main() -> ExitCode {
                     gold_only,
                     out,
                     query_mode,
+                    require_fts,
                 })
             })
         }

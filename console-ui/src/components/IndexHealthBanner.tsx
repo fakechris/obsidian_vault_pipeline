@@ -1,15 +1,8 @@
-/** Stage-4 repair surface: a thin warning strip shown ONLY when the sqlite
- * read-model failed to load (the model payload carries `sqlite_error`).
- * Today the server has already fallen back to the JSON projection, so data
- * stays correct — but once the fallback is retired this banner IS the
- * degradation story, so it ships with the switch, not after it. The button
- * triggers `POST /api/index/rebuild` (`ovp2 index` under the hood: full
- * rebuild + whole-model parity + atomic promote) and polls the status until
- * the run finishes; the banner clears itself when the next model poll loads
- * sqlite cleanly. */
+/** Live portal only. A repair is complete once the server has verified
+ * the new search index and a fresh model poll clears the warning. */
 import { useEffect, useState } from 'react';
 import { useI18n } from '../i18n';
-import { indexHealth } from '../lib/derive';
+import { indexBanner, repairFailure, type RepairPhase } from '../lib/derive';
 import { fetchIndexRebuildStatus, startIndexRebuild } from '../lib/api';
 import { useModel } from '../model';
 
@@ -18,68 +11,101 @@ const POLL_MS = 2_000;
 export default function IndexHealthBanner() {
   const { t } = useI18n();
   const { model } = useModel();
-  const [rebuilding, setRebuilding] = useState(false);
-  const [outcome, setOutcome] = useState<string | null>(null);
-
-  const serverRebuilding = model?.index_rebuild?.running ?? false;
-  const health = indexHealth(model?.sqlite_error, rebuilding || serverRebuilding);
+  const [phase, setPhase] = useState<RepairPhase>('idle');
+  const [failure, setFailure] = useState<string | null>(null);
+  const [retrying, setRetrying] = useState(false);
+  const issue = model?.search_index_issue ?? model?.sqlite_error;
+  const serverRunning = model?.index_rebuild?.running ?? false;
+  const busy = model?.ops?.last_run?.status === 'running';
+  const banner = indexBanner(issue, phase, model?.index_rebuild, failure);
 
   useEffect(() => {
-    if (!rebuilding) return;
-    const id = window.setInterval(() => {
-      fetchIndexRebuildStatus()
-        .then((status) => {
-          if (status.running) return;
-          setRebuilding(false);
-          if (status.last && status.last.ok === false) {
-            setOutcome(
-              t('indexHealth.rebuildFailed', {
-                err: status.last.error ?? status.last.stderr_tail ?? `exit ${status.last.exit}`,
-              }),
-            );
+    if (phase !== 'polling' && !(phase === 'idle' && serverRunning)) return;
+    let cancelled = false;
+    let timer: number;
+    const poll = async () => {
+      try {
+        const status = await fetchIndexRebuildStatus();
+        if (cancelled) return;
+        setRetrying(false);
+        if (!status.running) {
+          if (status.last?.ok === true) {
+            setFailure(null);
+            setPhase('verified');
           } else {
-            setOutcome(t('indexHealth.rebuildDone'));
+            setFailure(repairFailure(status.last));
+            setPhase('idle');
           }
-        })
-        .catch(() => {
-          // Transient poll failure: keep polling; the interval survives.
-        });
-    }, POLL_MS);
-    return () => window.clearInterval(id);
-  }, [rebuilding, t]);
+          window.dispatchEvent(new Event('ovp:model-refresh'));
+          return;
+        }
+      } catch {
+        if (cancelled) return;
+        setRetrying(true);
+      }
+      timer = window.setTimeout(poll, POLL_MS);
+    };
+    timer = window.setTimeout(poll, POLL_MS);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [phase, serverRunning]);
 
-  if (health === 'ok') {
-    // A finished rebuild's outcome stays visible until the error clears via
-    // the next model poll (success) or the operator retries (failure).
-    if (!outcome) return null;
+  useEffect(() => {
+    if (phase !== 'verified') return;
+    const timer = window.setTimeout(() => setPhase('idle'), 5_000);
+    return () => window.clearTimeout(timer);
+  }, [phase]);
+
+  useEffect(() => {
+    if (banner.state !== 'failed') return;
+    const timer = window.setTimeout(() => setFailure(null), 10_000);
+    return () => window.clearTimeout(timer);
+  }, [banner.state, failure]);
+
+  const start = async () => {
+    setFailure(null);
+    setRetrying(false);
+    setPhase('starting');
+    try {
+      await startIndexRebuild();
+      setPhase('polling');
+    } catch (e) {
+      setFailure(e instanceof Error ? e.message : String(e));
+      setPhase('idle');
+      window.dispatchEvent(new Event('ovp:model-refresh'));
+    }
+  };
+
+  if (banner.state === 'failed') {
     return (
-      <div className="index-health ok" role="status">
-        <span>{outcome}</span>
+      <div className="index-health warn" role="alert">
+        {t('indexHealth.rebuildFailed', { err: banner.error })}
       </div>
     );
   }
-
-  const start = () => {
-    setOutcome(null);
-    setRebuilding(true);
-    startIndexRebuild().catch((e: unknown) => {
-      setRebuilding(false);
-      setOutcome(t('indexHealth.rebuildFailed', { err: e instanceof Error ? e.message : String(e) }));
-    });
-  };
-
-  return (
-    <div className="index-health warn" role="alert">
-      {health === 'rebuilding' ? (
-        <span>{t('indexHealth.rebuilding')}</span>
-      ) : (
-        <>
-          <span>{t('indexHealth.error')}</span>
-          <button type="button" onClick={start}>
-            {t('indexHealth.rebuild')}
-          </button>
-        </>
-      )}
-    </div>
-  );
+  if (banner.state === 'error') {
+    const { message, error } = banner;
+    return (
+      <div className="index-health warn" role="alert">
+        <span>
+          {t(message)} {busy && t('indexHealth.busy')}
+          {error && <span className="index-health-detail">{t('indexHealth.rebuildFailed', { err: error })}</span>}
+        </span>
+        <button type="button" disabled={busy} onClick={start}>{t('indexHealth.rebuild')}</button>
+      </div>
+    );
+  }
+  if (banner.state === 'verified') {
+    return <div className="index-health ok" role="status">{t('indexHealth.rebuildDone')}</div>;
+  }
+  if (banner.state === 'rebuilding') {
+    return (
+      <div className="index-health warn" role="status">
+        {t(retrying ? 'indexHealth.retrying' : 'indexHealth.rebuilding')}
+      </div>
+    );
+  }
+  return null;
 }
