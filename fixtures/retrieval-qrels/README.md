@@ -73,3 +73,17 @@ labels. Unjudged sources need review. A citation-free reply alone cannot prove
 a correct abstention. Card and unit identifiers remain unchecked. The tool
 trace records raw ranks and IDs found in the model-facing results, which can
 be truncated. Keep reports and transcripts private.
+
+### Reviewing incomplete source labels
+
+Source recall measures overlap with known labels. For an open question, a
+zero can coexist with useful material outside the labeled pool. Check
+the per-question `source_review_required` and `unjudged_source_ids` in
+retrieval reports. The latter pools distinct unlabeled sources across tools
+without preserving tool rank. The report-level count is in questions.
+Review the underlying passages independently before adding any labels.
+Negative questions with hits also warrant inspection.
+
+Agent reports list unjudged attributed source IDs alongside their count.
+A matching citation ID alone cannot establish that a passage supports a
+particular answer. Review that judgment against the original text.

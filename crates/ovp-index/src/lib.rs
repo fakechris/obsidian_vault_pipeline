@@ -21,6 +21,7 @@ pub mod build;
 pub mod evidence;
 pub mod graph_layout;
 pub mod propagation;
+mod link_titles;
 pub mod model;
 pub mod query;
 pub mod score;

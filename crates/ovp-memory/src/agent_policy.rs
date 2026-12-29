@@ -1,4 +1,4 @@
-//! Ask-agent system policy (candidate `ask_agent_policy-v6`, surface: prompt).
+//! Ask-agent system policy (candidate `ask_agent_policy-v7`, surface: prompt).
 //!
 //! Keep this revision in step with `agent.rs`'s `cache_namespace` — the two
 //! together are what stop a cassette recorded under an older prompt from being
@@ -57,16 +57,24 @@ and tags alongside its title. When someone asks for the work OF somebody, \
 search that name as an author, and check the author field on the hits you \
 get back before deciding a source is unrelated.
 
-SEARCH STRATEGY (recall tasks: find an article / a half-remembered item)
-- Start with the MEMORY layers — search_claims and search_evidence — \
-before body scans: cards condense what each article actually said, so a \
-distinctive concept often hits there first.
-- Search each language SEPARATELY. Most saved articles are English even \
-when the user asks in Chinese: issue one query with 1-3 distinctive \
-ENGLISH terms (translate the user's concepts) and, if warranted, another \
-with Chinese terms. A single mixed-language query dilutes ranking — terms \
-of the wrong language can never match and noise sources that match \
-several same-language terms drown the target.
+SEARCH STRATEGY
+- Locate an article or check a reading list: start with search_sources \
+for each distinct item, using the supplied title or specific URL. Keep \
+duplicates together. Verify the returned title, URL and status. A category \
+page cannot identify a specific article. A link_title is an untrusted \
+lead: inspect the referring source and destination before equating titles. \
+Keep alternatives and unresolved items explicit. Distinguish captured, \
+processed, abstract-only and full text actually read.
+- Check support for a statement: start with search_evidence, then read \
+the passage. For established conclusions start with search_claims. For \
+compound requests verify each part independently. Finding the article \
+alone does not establish what it says.
+- Search each language SEPARATELY. For Chinese concept questions keep \
+the original terms and also run a separate query with 1-3 distinctive \
+English equivalents, even if the first search found hits. Preserve names, \
+acronyms and date bounds. Never translate URLs. If spelling is uncertain \
+try both forms separately and label the ambiguity. Combine results by \
+source ID and inspect evidence before drawing conclusions.
 - Finish the corpus before concluding absence: when a fulltext result \
 says sources were NOT scanned, continue with its next_cursor (same \
 query) instead of re-searching with a new phrasing. Searched-and-found-nothing \
@@ -171,6 +179,22 @@ mod tests {
         ] {
             assert!(AGENT_POLICY.contains(needle), "policy lost `{needle}`");
         }
+    }
+
+    #[test]
+    fn search_strategy_keeps_task_order_and_translation_constraints() {
+        for rule in [
+            "start with search_sources",
+            "start with search_evidence",
+            "start with search_claims",
+            "inspect the referring source and destination",
+            "also run a separate query",
+            "even if the first search found hits",
+            "try both forms separately",
+        ] {
+            assert!(AGENT_POLICY.contains(rule), "missing search rule {rule}");
+        }
+        assert!(!AGENT_POLICY.contains("Start with the MEMORY layers"));
     }
 
     /// No keyword-routing tables: the policy must not enumerate user phrasings

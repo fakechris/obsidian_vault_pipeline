@@ -203,6 +203,7 @@ CREATE INDEX idx_sources_date ON sources(date);
 CREATE TABLE source_tags(sha256 TEXT NOT NULL, tag TEXT NOT NULL, kind TEXT NOT NULL);
 CREATE INDEX idx_source_tags ON source_tags(tag, sha256);
 CREATE INDEX idx_source_tags_sha ON source_tags(sha256);
+CREATE TABLE source_link_titles(sha256 TEXT NOT NULL, label TEXT NOT NULL, referrer TEXT NOT NULL);
 CREATE TABLE source_entities(sha256 TEXT NOT NULL, entity TEXT NOT NULL);
 CREATE INDEX idx_source_entities ON source_entities(entity, sha256);
 CREATE INDEX idx_source_entities_sha ON source_entities(sha256);
@@ -411,6 +412,9 @@ fn build_into(
         let mut ent = tx
             .prepare("INSERT INTO source_entities(sha256, entity) VALUES(?1,?2)")
             .map_err(|e| format!("prepare source_entities: {e}"))?;
+        let mut links = tx
+            .prepare("INSERT INTO source_link_titles VALUES(?1,?2,?3)")
+            .map_err(|e| format!("prepare source_link_titles: {e}"))?;
         let mut smeta = tx
             .prepare("INSERT INTO source_meta(sha256, key, value) VALUES(?1,?2,?3)")
             .map_err(|e| format!("prepare source_meta: {e}"))?;
@@ -443,6 +447,10 @@ fn build_into(
             ])
             .map_err(|e| format!("source {}: {e}", s.sha256))?;
             let rowid = tx.last_insert_rowid();
+            for link in &s.link_titles {
+                links.execute((&s.sha256, &link.label, &link.from_source_id))
+                    .map_err(|e| format!("source_link_titles: {e}"))?;
+            }
             let mut fts_text = String::new();
             // The reader's own note is how people remember a source ("the one
             // I said was about X"), so it is searchable — but never evidence.
@@ -951,6 +959,22 @@ fn read_index_sqlite_at(path: &Path) -> Result<IndexModel, String> {
         .map_err(|e| format!("reading source_entities: {e}"))?
         .into_iter()
         .for_each(|(sha, entity)| entities_by_sha.entry(sha).or_default().push(entity));
+    // Old shadows have no hints. Only a missing table is optional.
+    let mut links_by_sha: HashMap<String, Vec<crate::model::LinkTitle>> = HashMap::new();
+    if conn.table_exists(None, "source_link_titles").map_err(|e| e.to_string())? {
+        conn.prepare("SELECT sha256, label, referrer FROM source_link_titles ORDER BY rowid")
+            .and_then(|mut st| {
+                let mut rows = st.query([])?;
+                while let Some(row) = rows.next()? {
+                    links_by_sha.entry(row.get(0)?).or_default().push(crate::model::LinkTitle {
+                        label: row.get(1)?,
+                        from_source_id: row.get(2)?,
+                    });
+                }
+                Ok(())
+            })
+            .map_err(|e| format!("reading source_link_titles: {e}"))?;
+    }
     let mut meta_by_sha: HashMap<String, std::collections::BTreeMap<String, String>> =
         HashMap::new();
     conn.prepare("SELECT sha256, key, value FROM source_meta ORDER BY rowid")
@@ -1005,6 +1029,7 @@ fn read_index_sqlite_at(path: &Path) -> Result<IndexModel, String> {
             let (tags, tags_inferred, tags_implied) =
                 tags_by_sha.remove(&row.0).unwrap_or_default();
             Ok(crate::model::SourceRow {
+                link_titles: links_by_sha.remove(&row.0).unwrap_or_default(),
                 entities: entities_by_sha.remove(&row.0).unwrap_or_default(),
                 meta: meta_by_sha.remove(&row.0).unwrap_or_default(),
                 sha256: row.0,
@@ -1540,6 +1565,7 @@ mod tests {
             run_id: Some("daily-2026-08-05".into()),
             totals: Totals::default(),
             sources: vec![SourceRow {
+                link_titles: Vec::new(),
                 sha256: "sha-a".into(),
                 status: SourceStatus::Processed,
                 title: Some("A 标题 <\"quoted\">".into()),
@@ -1662,6 +1688,24 @@ mod tests {
                 sampled: 6,
             }
         );
+    }
+
+    #[test]
+    fn link_titles_round_trip_and_pre_hint_shadows_remain_readable() {
+        let tmp = test_dir();
+        let mut m = model();
+        m.sources[0].link_titles.push(crate::model::LinkTitle {
+            label: "Earlier title".into(),
+            from_source_id: "referrer".into(),
+        });
+        let (path, _) = shadow_at(tmp.path(), &m, None).unwrap();
+        assert_eq!(read_index_sqlite_at(&path).unwrap(), m);
+        Connection::open(&path)
+            .unwrap()
+            .execute("DROP TABLE source_link_titles", [])
+            .unwrap();
+        m.sources[0].link_titles.clear();
+        assert_eq!(read_index_sqlite_at(&path).unwrap(), m);
     }
 
     #[test]

@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ovp_domain::VaultLayout;
+use ovp_domain::crystal::source_identity::canonical_source_url;
 use ovp_domain::crystal::{CrystalStatus, DurableRecord, StoreEvent, StrengthClass, fold_ledger};
 use ovp_index::{
     ClaimStatus, IndexModel, Query, QueryKind, SourceRow, read_index, run_query, source_status_str,
@@ -353,6 +354,7 @@ impl VaultTools {
                 if let Some(reranker) = &self.decision_reranker {
                     reranker.rerank_tool(&model, &query, &mut result, "search_sources", remaining.saturating_sub(started.elapsed()), self.serialized_cap);
                 }
+                guide_translation(&query, &mut result);
                 Ok(result)
             }
             ParsedCall::SearchEvidence { query, limit } => {
@@ -395,6 +397,7 @@ impl VaultTools {
                 if let Some(reranker) = &self.decision_reranker {
                     reranker.rerank_tool(&model, &query, &mut result, "search_evidence", remaining.saturating_sub(started.elapsed()), self.serialized_cap);
                 }
+                guide_translation(&query, &mut result);
                 Ok(result)
             }
             ParsedCall::SearchFulltext {
@@ -656,7 +659,7 @@ pub fn tool_definitions() -> Vec<ToolDef> {
     vec![
         tool_def(
             "search_sources",
-            "Search source METADATA only — title, author, URL, path, tags, and entities. Does not search article bodies; use search_fulltext. Does not search the reader-pack evidence layer; use search_evidence. When the local search index is available (result lane: fts), terms are tokenized (unspaced Chinese runs auto-expand into character bigrams) and relevance-matched across all metadata fields, so multi-term and cross-field queries work; hits matched only by the index carry match_reason: index. Without the index (lane: scan), the WHOLE query must appear as one substring in a single field (title/URL/path/author) or tag. For date-anchored questions ('看的那篇', 'early August', 'last month') pass date_from/date_to as inclusive ISO prefixes (YYYY, YYYY-MM, or YYYY-MM-DD) — both lanes then return only sources dated inside the window, and the applied window is echoed in the result; undated sources never match a window.",
+            "Search source METADATA only — title, author, URL, path, tags, entities and indexed inbound link titles. Use first for article identity and checklists. Compare the returned URL and status. A link_title carries a referring source ID and is only a clue. Does not search article bodies; use search_fulltext. Does not search the reader-pack evidence layer; use search_evidence. When the local search index is available (result lane: fts), terms are tokenized (unspaced Chinese runs auto-expand into character bigrams) and relevance-matched across all metadata fields, so multi-term and cross-field queries work; hits matched only by the index carry match_reason: index. Without the index (lane: scan), the WHOLE query must appear as one substring in a single field (title/URL/path/author) or tag. For date-anchored questions ('看的那篇', 'early August', 'last month') pass date_from/date_to as inclusive ISO prefixes (YYYY, YYYY-MM, or YYYY-MM-DD) — both lanes then return only sources dated inside the window, and the applied window is echoed in the result; undated sources never match a window.",
             json!({
                 "type": "object",
                 "properties": {
@@ -671,7 +674,7 @@ pub fn tool_definitions() -> Vec<ToolDef> {
         ),
         tool_def(
             "search_evidence",
-            "Search the reader-pack evidence layer by pack title and card titles — the best FIRST stop for 'I remember an article about…' recall questions, because card titles condense what each article actually said. Space-separated terms are OR-matched as case-insensitive verbatim substrings (unspaced Chinese runs auto-expand into character bigrams, so unsegmented Chinese queries work); hits rank by LANGUAGE-GROUP coverage (terms group by script; a hit's score is its best group's matched fraction, so fully matching the English terms outranks partially matching the Chinese ones; total matched terms then recency break ties) and report matched_terms. Prefer 1–3 distinctive terms, using the language the article is written in (an English article will not match Chinese terms); beyond 16 distinct terms only the first 16 are used. When the local search index is available (result lane: fts), card bodies and unit text/quotes are searched too and relevance fuses with the title ranking — index-lane hits carry matched_via (cards/units — the SURFACE that matched; cards covers title and content without field-level provenance) and matched_cards_fts, and their matched_terms may be empty (the match lives in text this tool does not echo). Without the index (lane: scan), matching is titles-only. Never searches raw source bodies (use search_fulltext).",
+            "Search the reader-pack evidence layer by pack title and card titles — use first for supporting evidence and after search_sources when locating an article by concept. Space-separated terms are OR-matched as case-insensitive verbatim substrings (unspaced Chinese runs auto-expand into character bigrams, so unsegmented Chinese queries work); hits rank by LANGUAGE-GROUP coverage (terms group by script; a hit's score is its best group's matched fraction, so fully matching the English terms outranks partially matching the Chinese ones; total matched terms then recency break ties) and report matched_terms. Prefer 1–3 distinctive terms, using the language the article is written in (an English article will not match Chinese terms); beyond 16 distinct terms only the first 16 are used. When the local search index is available (result lane: fts), card bodies and unit text/quotes are searched too and relevance fuses with the title ranking — index-lane hits carry matched_via (cards/units — the SURFACE that matched; cards covers title and content without field-level provenance) and matched_cards_fts, and their matched_terms may be empty (the match lives in text this tool does not echo). Without the index (lane: scan), matching is titles-only. Never searches raw source bodies (use search_fulltext).",
             json!({
                 "type": "object",
                 "properties": {
@@ -827,9 +830,8 @@ struct SourcesFtsLane {
 }
 
 /// [`search_sources`] with an optional bm25 rank from the sources FTS
-/// surface: fts-ranked ids lead by relevance; scan-only extras (whole-query
-/// substring matches fts tokenization cannot see) keep their v5 relative
-/// order after them — union, never a recall loss. Mirrors the claims lane.
+/// surface. Exact locators and matching link titles precede the usual
+/// FTS rank followed by scan-only extras, subject to the same result cap.
 fn search_sources_ranked(
     model: &IndexModel,
     query: &str,
@@ -842,7 +844,7 @@ fn search_sources_ranked(
 /// [`search_sources_ranked`] with an optional inclusive ISO-prefix date
 /// window (candidate `ask_vault_tools-v9`): BOTH lanes filter before
 /// fusion — the fts rank must not leak an out-of-window source the scan
-/// lane would exclude. No window = the exact v8 path.
+/// lane would exclude. The same window also applies to identity hints.
 fn search_sources_ranked_windowed(
     model: &IndexModel,
     query: &str,
@@ -919,12 +921,37 @@ fn search_sources_ranked_windowed(
         ids = fused;
     }
 
+    // A specific locator can otherwise be crowded out by documents that
+    // merely mention its tokens. Preserve ties and expose all candidates.
+    let locator = canonical_source_url(query);
+    let mut direct = Vec::new();
+    let mut hints = Vec::new();
+    for source in &model.sources {
+        if windowed && !date_in_window(source.date.as_deref(), date_from, date_to) {
+            continue;
+        }
+        if exact_url(source, locator.as_deref())
+            || source.title.as_deref().is_some_and(|t| t.to_lowercase() == query_lower)
+        {
+            direct.push(source.sha256.clone());
+        } else if matching_link(source, &query_lower).is_some() {
+            hints.push(source.sha256.clone());
+        }
+    }
+    if !direct.is_empty() || !hints.is_empty() {
+        direct.extend(hints);
+        direct.append(&mut ids);
+        seen.clear();
+        direct.retain(|id| seen.insert(id.clone()));
+        ids = direct;
+    }
+
     let mut truncated = ids.len() > limit || fts_saturated || terms_capped;
     let mut hits = ids
         .into_iter()
         .take(limit)
         .filter_map(|id| model.sources.iter().find(|source| source.sha256 == id))
-        .map(|source| source_search_hit(source, &query_lower))
+        .map(|source| source_search_hit(source, &query_lower, locator.as_deref()))
         .collect::<Vec<_>>();
     truncated |= cap_aggregate(&mut hits);
     let mut out = json!({"hits": hits, "truncated": truncated, "lane": lane});
@@ -3145,13 +3172,42 @@ pub fn list_recent_sources(model: &IndexModel, n: usize, date: Option<&str>) -> 
     json!({"sources": sources, "truncated": total > n})
 }
 
-fn source_search_hit(source: &SourceRow, query_lower: &str) -> Value {
-    let match_reason = if source
+fn guide_translation(query: &str, result: &mut Value) {
+    if query.chars().any(ovp_index::score::is_cjk) && canonical_source_url(query).is_none() {
+        result["query_guidance"] = json!(
+            "For concept searches, also run a separate English query if not already done. Keep the original results, names and date bounds."
+        );
+    }
+}
+
+fn exact_url(source: &SourceRow, locator: Option<&str>) -> bool {
+    locator.is_some_and(|key| source.url.as_deref().and_then(canonical_source_url).as_deref() == Some(key))
+}
+
+fn matching_link<'a>(
+    source: &'a SourceRow,
+    query_lower: &str,
+) -> Option<&'a ovp_index::model::LinkTitle> {
+    source.link_titles.iter().find(|link| {
+        let label = link.label.to_lowercase();
+        label == query_lower
+            || (query_lower.chars().filter(|c| c.is_alphanumeric()).take(6).count() >= 6
+                && label.split_once([':', '：', '—']).is_some_and(|(title, _)| title.trim() == query_lower))
+    })
+}
+
+fn source_search_hit(source: &SourceRow, query_lower: &str, locator: Option<&str>) -> Value {
+    let link = matching_link(source, query_lower);
+    let match_reason = if exact_url(source, locator) {
+        "canonical_url"
+    } else if source
         .title
         .as_deref()
         .is_some_and(|value| value.to_lowercase().contains(query_lower))
     {
         "title"
+    } else if link.is_some() {
+        "link_title"
     } else if source
         .url
         .as_deref()
@@ -3187,6 +3243,12 @@ fn source_search_hit(source: &SourceRow, query_lower: &str) -> Value {
         "index"
     };
     let mut out = Map::new();
+    out.insert("status".into(), json!(source_status_str(source.status)));
+    insert_option(&mut out, "processed_on", source.processed_on.as_deref());
+    insert_option(&mut out, "content_date", source.content_date.as_deref());
+    if let Some(link) = link {
+        out.insert("link_title".into(), json!(link));
+    }
     out.insert("source_id".into(), json!(source.sha256));
     out.insert(
         "title".into(),
@@ -3913,6 +3975,7 @@ mod tests {
 
     fn source(sha256: &str, title: &str, rel_path: Option<&str>, date: Option<&str>) -> SourceRow {
         SourceRow {
+            link_titles: Vec::new(),
             sha256: sha256.into(),
             status: SourceStatus::Processed,
             title: Some(title.into()),
@@ -4238,6 +4301,46 @@ mod tests {
         assert!(!passage.contains(SENTINEL), "leaked via chunk passage: {passage}");
     }
 
+    #[test]
+    fn source_identity_preserves_provenance_windows_and_competing_titles() {
+        let mut a = source("Post", "New headline", None, Some("2025-01-10"));
+        a.link_titles.push(ovp_index::model::LinkTitle {
+            label: "Winter Atlas: Field guide".into(),
+            from_source_id: "ref".into(),
+        });
+        let mut b = source("other", "Another headline", None, Some("2025-02-10"));
+        b.link_titles.clone_from(&a.link_titles);
+        let m = fixture_model(vec![a, b, source("ref", "Links", None, None)], vec![], vec![]);
+        let fts = SourcesFtsLane {
+            rank: vec!["ref".into(), "Post".into()],
+            saturated: false,
+            terms: vec![],
+            terms_capped: false,
+        };
+        let r = search_sources_ranked(&m, "Winter Atlas", 3, Some(fts));
+        assert_eq!(r["hits"][0]["source_id"], "Post");
+        assert_eq!(r["hits"][0]["match_reason"], "link_title");
+        assert_eq!(r["hits"][0]["link_title"]["from_source_id"], "ref");
+        assert_eq!(r["hits"][0]["status"], "processed");
+        assert_eq!(r["hits"][1]["source_id"], "other");
+        assert_eq!(r["hits"][2]["source_id"], "ref");
+        let r = search_sources_ranked_windowed(&m, "Winter Atlas", 1, None, Some("2025-02"), None);
+        assert_eq!(r["hits"][0]["source_id"], "other");
+        let r = search_sources(&m, "https://www.example.test/Post/?utm_source=feed", 1);
+        assert_eq!(r["hits"][0]["match_reason"], "canonical_url");
+        assert!(search_sources(&m, "Winter", 3)["hits"].as_array().unwrap().is_empty());
+        assert!(!exact_url(&m.sources[0], Some("example.test/post")));
+    }
+
+    #[test]
+    fn translation_guidance_keeps_separate_queries_and_skips_urls() {
+        for (query, expected) in [("候鸟迁徙", true), ("bird migration", false), ("https://example.org/地图", false)] {
+            let mut result = json!({"hits": []});
+            guide_translation(query, &mut result);
+            assert_eq!(result.get("query_guidance").is_some(), expected);
+        }
+    }
+
     fn fixture_model(
         sources: Vec<SourceRow>,
         packs: Vec<PackRow>,
@@ -4373,6 +4476,7 @@ mod tests {
         };
         let sources = description("search_sources");
         assert!(sources.contains("METADATA only"));
+        assert!(sources.contains("Use first for article identity"));
         assert!(sources.contains("author"));
         assert!(sources.contains("entities"));
         assert!(sources.contains("search_fulltext"));
@@ -4392,6 +4496,7 @@ mod tests {
         assert!(sources.contains("undated sources never match"));
         let evidence = description("search_evidence");
         assert!(evidence.contains("pack title and card titles"));
+        assert!(evidence.contains("first for supporting evidence"));
         assert!(evidence.contains("OR-matched"));
         assert!(evidence.contains("matched_terms"));
         assert!(evidence.contains("1–3 distinctive terms"));
@@ -4870,6 +4975,7 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0]["pack_title"], "Alpha pack");
         assert_eq!(hits[0]["matched_via"], json!("cards"));
+        assert!(out["query_guidance"].is_string());
 
         // Sources surface: a multi-term query ("手写 求职") is structurally
         // invisible to the scan lane's whole-query substring match — only
@@ -4885,6 +4991,7 @@ mod tests {
         assert_eq!(hits.len(), 1, "fts-only source hit must surface: {out}");
         assert_eq!(hits[0]["source_id"], "dddd4444");
         assert_eq!(hits[0]["match_reason"], "index");
+        assert!(out["query_guidance"].is_string());
 
         // v7: the SAME lookup phrased as a natural-language request — the
         // scaffolding ("帮我找一篇文章","笔记") strips before tokenization,

@@ -54,6 +54,8 @@ impl PublicView {
             // — the same class as `last_run_id`, which is already cleared —
             // and it is meaningless to a public reader. Private by default.
             s.meta.clear();
+            // A public article can have inbound links from private notes.
+            s.link_titles.clear();
             // `author` is KEPT, deliberately: it is the byline of an article
             // that is already public, and the `url` beside it names the same
             // person or org anyway. This scrubber works by deletion, so every
@@ -177,6 +179,10 @@ mod tests {
 
     fn src(sha: &str, status: SourceStatus, reason: Option<&str>) -> SourceRow {
         SourceRow {
+            link_titles: vec![ovp_index::model::LinkTitle {
+                label: "Private link text".into(),
+                from_source_id: "private".into(),
+            }],
             sha256: sha.into(),
             status,
             title: Some("t".into()),
@@ -275,6 +281,7 @@ mod tests {
         assert!(m.sources[0].tags_inferred.is_empty());
         assert_eq!(m.sources[0].annotation, None);
         // Capture provenance is pipeline internals, not public metadata.
+        assert!(m.sources[0].link_titles.is_empty());
         assert!(m.sources[0].meta.is_empty(), "{:?}", m.sources[0].meta);
         // URL entities are public content (unlike personal tags) — they survive.
         assert_eq!(m.sources[0].entities, vec!["github:owner/repo".to_string()]);

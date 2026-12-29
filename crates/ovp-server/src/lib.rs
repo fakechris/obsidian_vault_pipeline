@@ -6367,6 +6367,7 @@ mod tests {
                 ..Default::default()
             },
             sources: vec![SourceRow {
+                link_titles: Vec::new(),
                 sha256: "aaaa1111".into(),
                 status: SourceStatus::Processed,
                 title: Some("Good Article".into()),
@@ -7667,6 +7668,7 @@ mod tests {
     /// A raw-inbox SourceRow with the given status, rel_path under 01-Raw.
     fn raw_source(sha: &str, status: ovp_index::SourceStatus, file: &str) -> ovp_index::SourceRow {
         ovp_index::SourceRow {
+            link_titles: Vec::new(),
             sha256: sha.into(),
             status,
             title: None,

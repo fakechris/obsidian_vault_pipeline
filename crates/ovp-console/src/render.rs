@@ -429,6 +429,7 @@ mod tests {
             totals: Totals { sources: 2, processed: 1, blocked: 1, packs: 1, claims_durable: 1, claims_caveated: 1, runs: 1, ..Default::default() },
             sources: vec![
                 SourceRow {
+                    link_titles: Vec::new(),
                     sha256: "aaaa".into(),
                     status: SourceStatus::Processed,
                     title: Some("Good <Article> & Co".into()),
@@ -454,6 +455,7 @@ mod tests {
                     xy: None,
                 },
                 SourceRow {
+                    link_titles: Vec::new(),
                     sha256: "cccc".into(),
                     status: SourceStatus::Blocked,
                     title: Some("Flaky".into()),

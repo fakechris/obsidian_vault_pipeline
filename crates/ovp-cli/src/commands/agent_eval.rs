@@ -356,7 +356,9 @@ fn score(q: &Qrel, catalog: &Catalog, session: &str, events: &[Event]) -> Result
     row["matched_sources"] = json!(matched);
     row["labeled_sources"] = json!(sources.len());
     row["attributed_sources"] = json!(attributed.len());
-    row["unjudged_sources"] = json!(attributed.difference(&sources).count());
+    let unjudged: Vec<_> = attributed.difference(&sources).collect();
+    row["unjudged_sources"] = json!(unjudged.len());
+    row["unjudged_source_ids"] = json!(unjudged);
     row["labeled_source_fraction"] = json!(
         (!attributed.is_empty() && !sources.is_empty())
             .then(|| matched as f64 / attributed.len() as f64)
@@ -388,6 +390,7 @@ fn summarize(rows: &[Value]) -> Value {
         "questions_run": rows.len(),
         "completed": completed.len(),
         "errors": rows.len() - completed.len(),
+        "citation_basis": "Reference overlap only. Review whether each cited passage supports its claim.",
         "gold_source_cited": rate("gold_source_cited"),
         "gold_claim_cited": rate("gold_claim_cited"),
         "grade3_cited": rate("grade3_cited"),
@@ -558,6 +561,7 @@ mod tests {
         .unwrap();
         assert_eq!(r["gold_source_cited"], true);
         assert_eq!(r["unjudged_sources"], 1);
+        assert_eq!(r["unjudged_source_ids"], json!(["abce"]));
         assert_eq!(r["unresolved"], json!(["source:abc"]));
         assert_eq!(r["unchecked"], json!(["unit:x"]));
         let summary = summarize(&[row, r]);
