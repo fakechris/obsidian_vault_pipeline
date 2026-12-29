@@ -652,8 +652,9 @@ export interface IndexModel {
    * 'sqlite' (the read-model shadow) or 'json' (the legacy fallback).
    * Absent in static snapshots. */
   serving_backend?: string;
-  /** Live-server overlay: the last sqlite load failure, null when healthy.
-   * Non-null drives the repair banner (rebuild button). */
+  /** Search health is independent of the storage backend serving the portal. */
+  search_index_issue?: 'missing' | 'stale' | 'unreadable' | null;
+  /** Retained for compatibility with servers that only report load failures. */
   sqlite_error?: string | null;
   /** Live-server overlay: packs the semantic-themes projection has never
    * clustered. Non-zero surfaces in the Today attention feed — the daily

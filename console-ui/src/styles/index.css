@@ -48,3 +48,21 @@
   color: inherit;
   cursor: pointer;
 }
+
+.index-health {
+  justify-content: center;
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+.index-health-detail {
+  display: block;
+  overflow-wrap: anywhere;
+  max-width: 72ch;
+}
+.index-health button:not(:disabled):hover {
+  text-decoration: underline;
+}
+.index-health button:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
