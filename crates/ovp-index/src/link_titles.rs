@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use ovp_domain::crystal::source_identity::canonical_source_url;
+use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
 
 use crate::model::{LinkTitle, SourceRow};
 
@@ -32,84 +33,53 @@ impl LinkTitles {
     }
 
     pub fn observe(&mut self, from: usize, source_id: &str, body: &str) {
-        let mut fence: Option<(char, usize)> = None;
-        for line in body.lines() {
-            let mut line = line.trim_start();
-            if let Some((marker, width)) = fence {
-                let tail = line.trim_start_matches(marker);
-                if line.len() - tail.len() >= width && tail.trim().is_empty() {
-                    fence = None;
+        if !body.contains("](") {
+            return;
+        }
+        // The parser handles code blocks, escapes and inline formatting.
+        // Reject images (including links inside alt text) and partial labels.
+        let mut image_depth = 0;
+        let mut target = None;
+        let mut label = String::new();
+        for event in Parser::new(body) {
+            match event {
+                Event::Start(Tag::Image { .. }) => {
+                    image_depth += 1;
+                    target = None;
                 }
-                continue;
-            }
-            if let Some(marker @ ('~' | '`')) = line.chars().next() {
-                let width = line.len() - line.trim_start_matches(marker).len();
-                if width >= 3 {
-                    fence = Some((marker, width));
-                    continue;
+                Event::End(TagEnd::Image) => image_depth -= 1,
+                Event::Start(Tag::Link {
+                    link_type: LinkType::Inline,
+                    dest_url,
+                    ..
+                }) if image_depth == 0 => {
+                    label.clear();
+                    target = canonical_source_url(&dest_url)
+                        .and_then(|key| self.targets.get(&key).copied().flatten())
+                        .filter(|&i| i != from);
                 }
-            }
-            // Only inspect single-line prose. Code spans close on a run of
-            // exactly the opening length, even when they contain lone ticks.
-            let mut code_width = 0;
-            while !line.is_empty() {
-                if line.starts_with('`') {
-                    let tail = line.trim_start_matches('`');
-                    let width = line.len() - tail.len();
-                    if code_width == 0 {
-                        code_width = width;
-                    } else if code_width == width {
-                        code_width = 0;
+                Event::Text(text) | Event::Code(text) if target.is_some() => {
+                    if label.len() + text.len() > 384 {
+                        target = None;
+                    } else {
+                        label.push_str(&text);
                     }
-                    line = tail;
-                    continue;
                 }
-                let (mut rest, tail) = line.split_at(line.find('`').unwrap_or(line.len()));
-                line = tail;
-                if code_width != 0 {
-                    continue;
-                }
-                while let Some((left, right)) = rest.split_once("](") {
-                    rest = right;
-                    let Some((before, label)) = left.rsplit_once('[') else {
-                        continue;
-                    };
+                Event::SoftBreak | Event::HardBreak | Event::InlineHtml(_) => target = None,
+                Event::End(TagEnd::Link) => {
+                    let Some(i) = target.take() else { continue };
                     let label = label.trim();
-                    if before.ends_with(['!', '\\'])
-                        || label.len() > 384
+                    if label.contains("://")
                         || label
                             .chars()
                             .filter(|c| c.is_alphanumeric())
                             .take(6)
                             .count()
                             < 6
-                        || label.contains(['[', ']'])
-                        || label.contains("://")
                     {
                         continue;
                     }
-                    // Stop at the first invalid character. A nested opener
-                    // can start a new link, so leave it for the next iteration.
-                    let Some(end) = right
-                        .find(|c: char| matches!(c, '(' | ')' | '[' | ']') || c.is_whitespace())
-                    else {
-                        break;
-                    };
-                    let (url, suffix) = right.split_at(end);
-                    let Some(tail) = suffix.strip_prefix(')') else {
-                        continue;
-                    };
-                    rest = tail;
-                    let Some(key) = canonical_source_url(url) else {
-                        continue;
-                    };
-                    let Some(&Some(target)) = self.targets.get(&key) else {
-                        continue;
-                    };
-                    if target == from {
-                        continue;
-                    }
-                    let labels = self.pending.entry(target).or_default();
+                    let labels = self.pending.entry(i).or_default();
                     if labels.len() < 12 && !labels.iter().any(|t| t.label == label) {
                         labels.push(LinkTitle {
                             label: label.to_owned(),
@@ -117,6 +87,7 @@ impl LinkTitles {
                         });
                     }
                 }
+                _ => {}
             }
         }
     }
@@ -132,6 +103,39 @@ impl LinkTitles {
 mod tests {
     use super::*;
     use crate::model::SourceStatus;
+
+    #[test]
+    fn only_rendered_links_in_prose_and_list_continuations_are_hints() {
+        let mut rows = [SourceRow::blank("target", SourceStatus::Queued)];
+        rows[0].url = Some("https://example.org/post".into());
+        let mut links = LinkTitles::new(&rows);
+        for line in [
+            "Intro\n\n    [Indented code](https://example.org/post)",
+            "- List item\n\n    [**List link**](https://example.org/post)",
+            "Before ``literal [Unmatched run](https://example.org/post)",
+            r"Escaped \`see [Escaped ticks](https://example.org/post)\`",
+            r"Even \\`[Hidden link](https://example.org/post)`",
+            r"Code `literal\` [Outside span](https://example.org/post)",
+            "![image [Nested image text](https://example.org/post)](a.png)",
+        ] {
+            links.observe(1, "ref", line);
+        }
+        links.attach(&mut rows);
+        let labels: Vec<_> = rows[0]
+            .link_titles
+            .iter()
+            .map(|t| t.label.as_str())
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "List link",
+                "Unmatched run",
+                "Escaped ticks",
+                "Outside span"
+            ]
+        );
+    }
 
     #[test]
     fn code_and_broken_destinations_do_not_hide_real_links_or_create_aliases() {
