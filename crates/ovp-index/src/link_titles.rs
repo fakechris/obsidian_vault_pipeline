@@ -32,23 +32,43 @@ impl LinkTitles {
     }
 
     pub fn observe(&mut self, from: usize, source_id: &str, body: &str) {
-        let mut fence = None;
+        let mut fence: Option<(char, usize)> = None;
         for line in body.lines() {
-            let line = line.trim_start();
-            if let Some(marker) = fence {
-                if line.starts_with(marker) {
+            let mut line = line.trim_start();
+            if let Some((marker, width)) = fence {
+                let tail = line.trim_start_matches(marker);
+                if line.len() - tail.len() >= width && tail.trim().is_empty() {
                     fence = None;
                 }
                 continue;
             }
-            if line.starts_with("~~~") || line.starts_with("```") {
-                fence = Some(&line[..3]);
-                continue;
+            if let Some(marker @ ('~' | '`')) = line.chars().next() {
+                let width = line.len() - line.trim_start_matches(marker).len();
+                if width >= 3 {
+                    fence = Some((marker, width));
+                    continue;
+                }
             }
-            // Intentionally accept only simple single-line links. Skip images,
-            // inline code, nested destinations and malformed URLs.
-            for span in line.split('`').step_by(2) {
-                let mut rest = span;
+            // Only inspect single-line prose. Code spans close on a run of
+            // exactly the opening length, even when they contain lone ticks.
+            let mut code_width = 0;
+            while !line.is_empty() {
+                if line.starts_with('`') {
+                    let tail = line.trim_start_matches('`');
+                    let width = line.len() - tail.len();
+                    if code_width == 0 {
+                        code_width = width;
+                    } else if code_width == width {
+                        code_width = 0;
+                    }
+                    line = tail;
+                    continue;
+                }
+                let (mut rest, tail) = line.split_at(line.find('`').unwrap_or(line.len()));
+                line = tail;
+                if code_width != 0 {
+                    continue;
+                }
                 while let Some((left, right)) = rest.split_once("](") {
                     rest = right;
                     let Some((before, label)) = left.rsplit_once('[') else {
@@ -68,12 +88,17 @@ impl LinkTitles {
                     {
                         continue;
                     }
-                    let Some((url, tail)) = right.split_once(')') else {
+                    // Stop at the first invalid character. A nested opener
+                    // can start a new link, so leave it for the next iteration.
+                    let Some(end) = right
+                        .find(|c: char| matches!(c, '(' | ')' | '[' | ']') || c.is_whitespace())
+                    else {
+                        break;
+                    };
+                    let (url, suffix) = right.split_at(end);
+                    let Some(tail) = suffix.strip_prefix(')') else {
                         continue;
                     };
-                    if url.contains(['(', '[', ']']) || url.chars().any(char::is_whitespace) {
-                        continue;
-                    }
                     rest = tail;
                     let Some(key) = canonical_source_url(url) else {
                         continue;
@@ -107,6 +132,36 @@ impl LinkTitles {
 mod tests {
     use super::*;
     use crate::model::SourceStatus;
+
+    #[test]
+    fn code_and_broken_destinations_do_not_hide_real_links_or_create_aliases() {
+        let mut rows = [SourceRow::blank("target", SourceStatus::Queued)];
+        rows[0].url = Some("https://example.org/post".into());
+        let mut links = LinkTitles::new(&rows);
+        let body = "````md
+```
+[Short fence](https://example.org/post)
+```` not a closer
+[Invalid fence](https://example.org/post)
+`````
+Before ``literal ` [Code label](https://example.org/post)`` [Real label](https://example.org/post)
+[Broken](bad [Another title](https://example.org/post)";
+        links.observe(1, "ref", body);
+        let malformed = "[abcdef](".repeat(40_000);
+        links.observe(1, "ref", &malformed);
+        links.observe(
+            1,
+            "ref",
+            &format!("{malformed}[Last title](https://example.org/post)"),
+        );
+        links.attach(&mut rows);
+        let labels: Vec<_> = rows[0]
+            .link_titles
+            .iter()
+            .map(|t| t.label.as_str())
+            .collect();
+        assert_eq!(labels, ["Real label", "Another title", "Last title"]);
+    }
 
     #[test]
     fn link_titles_require_a_unique_other_saved_destination() {
